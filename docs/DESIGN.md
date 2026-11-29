@@ -2187,6 +2187,58 @@ tile drops from about 9.7 µs toward 6–7 µs. Tier 1 is then about 1.3–1.4×
 time, enough for goal 1 on all four shapes. If the copies themselves are the wait, the gain is
 smaller: L2 hits instead of DRAM misses on loads that were already asynchronous.
 
+### Run 1137 (jobs 16271161, 16272607, 16274934): D38 cuts the big decode steps 7–16%; goal 1 met on three of four shapes
+
+Code f88f4de on the RTX PRO 6000 (node atl1-1-03-020-2-0, free embers tier). Fixture ALL MATCH
+and the 35 selected GPU tests pass, the prefetch and sub-split tests among them. The test stage
+and the profile stage each hit one time cap and passed on the second attempt. Every
+non-deferred tcpv config has 0 uncertified rows (the deferred `ds` configs keep their 1 at B=32 4K,
+as in run 1136).
+
+Best step (ms) and ratio to FlashInfer's best; 1136 is the run before D38:
+
+| shape | 1136 | 1137 | config | ratio | goal 1 |
+|---|---|---|---|---|---|
+| decode B=1 64K | 0.398 | 0.359 | h | 1.92× | met |
+| decode B=8 16K | 0.749 | 0.695 | default | 1.94× | met |
+| decode B=32 4K | 0.838 | 0.771 | x2 | 2.15× | no |
+| decode B=32 16K | 3.066 | 2.585 | x2 | 1.84× | met |
+| verify B=1 16K | 0.330 | 0.338 | s1 | 16.2× | |
+| verify B=8 4K | 0.523 | 0.511 | pm | 15.3× | |
+| verify B=8 16K | 1.671 | 1.561 | s1 | 4.3× | |
+
+Same-run A/B at matching split counts (ms):
+
+| shape, splits | off (p0) | per-key words only (pm) | on (mode 2) | on / off |
+|---|---|---|---|---|
+| B=1 64K, default | 0.412 | 0.397 | 0.399 | 0.97 |
+| B=1 64K, h | 0.393 | n/a | 0.359 | 0.91 |
+| B=8 16K, default | 0.751 | 0.737 | 0.695 | 0.93 |
+| B=8 16K, x2 | 0.728 | n/a | 0.698 | 0.96 |
+| B=32 4K, default | 0.889 | 0.848 | 0.797 | 0.90 |
+| B=32 4K, x2 | 0.835 | n/a | 0.771 | 0.92 |
+| B=32 16K, default | 3.261 | 3.090 | 2.778 | 0.85 |
+| B=32 16K, x2 | 3.007 | n/a | 2.585 | 0.86 |
+
+`pm` was measured at the default splits only.
+
+- **What the modes buy.** At default splits the per-key words alone (`pm`) save 2–5%. The digit
+  rows save a further 6–10% on the B=8 and B=32 shapes and nothing on B=1 64K, where the gain shows
+  only at `h` (no `pm` there). So the flag words are part of the wait, not most of it. Best config
+  against best config with the prefetch off (p0, x2p0, hp0), D38 saves 9% on B=1 64K, 5% on B=8 16K,
+  8% on B=32 4K and 14% on B=32 16K.
+- **What is left.** Tier 1's tile is 8.9 µs on B=32 4K (9.7 in run 1136). "Rest of the loop" is
+  4.9 µs on B=32 4K, 4.7 on B=8 16K and 3.9 on B=32 16K, against 3.7–3.8 µs of scores, exp2, P·V
+  and merge. Why B=32 4K and B=8 16K wait longer than B=32 16K is not established.
+- **B=32 4K.** Tier 1 plus its combine is 0.709 ms, or 1.97× alone (profiled). Tier 2's split
+  and combine add 0.051 ms for 4 of 2048 NEED pairs. The bench needs 0.053 ms less to reach 2.00×
+  (0.718 ms), so removing tier 2 entirely would only just reach the bar; tier 1 must also improve.
+- **The prefetch costs time on small decode shapes and on verify.** With it off, decode B=1 up to
+  16K, B=8 up to 4K and B=32 1K run 0–4% faster (B=1 4K 0.043 against 0.045). Verify (block_m 16)
+  is 3–6% faster with it off at the default splits on every n ≥ 4K shape (B=1 16K 0.340 against
+  0.360, B=8 16K 1.605 against 1.671). The small decode shapes fit in L2; verify B=8 16K does not,
+  so L2 residency does not explain verify. `s1` (which has the prefetch on) wins verify B=8 16K.
+
 ## Open questions
 
 - **Q1. Real activations.** How wide must the score, Z and N windows be on real model
