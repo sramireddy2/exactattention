@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 import traceback
 
@@ -44,7 +45,7 @@ import torch.nn.functional as F
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from exactattn import default_alpha  # noqa: E402
-from exactattn.triton_kernels import _LAST_DEBUG, launch, tc_slices_device, tc_v_slices_device  # noqa: E402
+from exactattn.triton_kernels import _LAST_DEBUG, balanced_splits, launch, tc_slices_device, tc_v_slices_device  # noqa: E402
 
 HQ, HKV, D = 16, 8, 128
 DEV = os.environ.get("EA_BENCH_DEVICE", "cuda")   # "cpu" + TRITON_INTERPRET=1 for a smoke test
@@ -61,8 +62,10 @@ PAGE = 16
 # "d" defers the windowed score recompute to tier 2 (which reruns the whole row), "ds" defers it
 # with tier 2 rerunning only the deferred splits, and "dsx2" is "ds" at twice the splits (D28);
 # "w" recomputes every uncertified tile whole instead of by key column (D30).
-# A "p0" suffix turns tier 1's L2 prefetch off and "pm" keeps only its per-key words (D38), so
-# "p0", "x2p0" and "hp0" are the A/Bs of the default, "x2" and "h" configs.
+# A "p0" suffix turns tier 1's L2 prefetch off, "pm" keeps only its per-key words, "pn" leaves out
+# the program-start hints, "p3" forces them all (D38, D39), and "pd1"/"pd3" use distance 1 or 3;
+# "x2pn" and "hpn" are the A/Bs of "x2" and "h". "b" picks the KV splits that balance the programs
+# over the SMs (balanced_splits, D39), and "bs" does so assuming cheap program starts.
 # The last configs are A/Bs, and cross-checks that none of these choices can change bits.
 CONFIGS = {"int64": [(32, 4, None, "int", 16, 4, None), (32, 4, None, "f64", 16, 4, None)],
            "tc": [(32, 4, None, "int", 16, 4, None), (64, 8, None, "int", 16, 4, None),
@@ -74,10 +77,11 @@ CONFIGS = {"int64": [(32, 4, None, "int", 16, 4, None), (32, 4, None, "f64", 16,
                     (32, 4, 16, "int", 32, 4, None), (128, 8, None, "int", 64, 4, "s1"),
                     (128, 8, None, "int", 64, 4, "h"), (128, 8, None, "int", 64, 4, "x2"),
                     (128, 8, None, "int", 64, 4, "d"), (128, 8, None, "int", 64, 4, "ds"),
-                    (128, 8, None, "int", 64, 4, "dsx2"), (64, 8, None, "int", 64, 4, "ds"),
                     (128, 8, None, "int", 64, 4, "w"), (128, 8, None, "int", 64, 4, "p0"),
-                    (128, 8, None, "int", 64, 4, "x2p0"), (128, 8, None, "int", 64, 4, "hp0"),
-                    (128, 8, None, "int", 64, 4, "pm")]}
+                    (128, 8, None, "int", 64, 4, "p3"), (128, 8, None, "int", 64, 4, "b"),
+                    (128, 8, None, "int", 64, 4, "bs"), (128, 8, None, "int", 64, 4, "bpn"), (128, 8, None, "int", 64, 4, "x2pn"),
+                    (128, 8, None, "int", 64, 4, "hpn"), (128, 8, None, "int", 64, 4, "x2pd1"),
+                    (128, 8, None, "int", 64, 4, "x2pd3")]}
 
 
 def time_step(fn, iters: int, warmup: int = 3):
@@ -208,10 +212,13 @@ class Case:
     def exact(self, mode: str, sms: int, block_dv: int = 32, num_warps: int = 4, block_m=None, exp2="int",
               block_n: int = 16, sq: int = 4, regs=None, timers: bool = False):
         B, n, T = self.B, self.n, self.T
-        pf = None
-        if isinstance(regs, str) and regs.endswith(("p0", "pm")):
-            pf = 0 if regs.endswith("p0") else 1                            # DESIGN D38 A/Bs
-            regs = regs[:-2] or None
+        pf, pd = None, 2                                                    # DESIGN D38, D39 A/Bs
+        mt = re.search(r"(p0|pm|pn|p3|pd1|pd3)$", regs) if isinstance(regs, str) else None
+        if mt:
+            tok = mt.group(1)
+            pf = {"p0": 0, "pm": 1, "pn": 2}.get(tok, 3)
+            pd = int(tok[2:]) if tok.startswith("pd") else 2
+            regs = regs[:mt.start()] or None
         defer = {"d": "row", "ds": "split", "dsx2": "split"}.get(regs, False)
         if defer:
             regs = "x2" if regs == "dsx2" else None
@@ -237,9 +244,11 @@ class Case:
             splits = max(1, splits // 2)
         elif regs == "x2":
             splits = min(max(1, n // 128), 2 * splits)
+        elif regs in ("b", "bs"):
+            splits = balanced_splits(progs, n, sms, block_n, start=1.0 if regs == "b" else 0.2)
         kw = dict(splits=splits, block_m=block_m, block_n=block_n, block_dv=block_dv,
                   num_warps=num_warps, exp2=exp2, timers=timers, defer_scores=defer, col_fallback=colf,
-                  prefetch=pf)
+                  prefetch=pf, prefetch_dist=pd)
         if regs == "s1":
             kw.update(num_stages=1)
         elif isinstance(regs, int):

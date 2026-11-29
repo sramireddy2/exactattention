@@ -23,6 +23,8 @@ SYCL within 4 ulp, numpy too); exp2="f64" uses that path for every tile.
 
 from __future__ import annotations
 
+import heapq
+
 import numpy as np
 import torch
 import triton
@@ -816,7 +818,7 @@ def _prefetch_meta(KLSB, KERR, KLOST, VLSB, VBAD, keys, on):
                                             (VBAD + keys).to(tl.int64, bitcast=True)[:, None]))))
     e8 = ((i % 16) == 0) | last                     # int64 words: 16 per line
     e4 = ((i % 32) == 0) | last                     # int32 flag words
-    e1 = (i == 0) | last                            # int8 flag words
+    e1 = ((i % 128) == 0) | last                    # int8 flag words
     m = (col < 3) & e8[:, None]
     m = m | ((col == 3) & e4[:, None]) | ((col == 4) & e1[:, None])
     return _l2_prefetch(a, (m & on[:, None]).to(tl.int32))
@@ -908,6 +910,23 @@ def _split_program(pid_m, pid_s, pid_c, Q, K, V, KVLEN, ROWS, AM, AE,
     kvl = tl.load(KVLEN + rows, mask=rmask, other=0)
     dd = tl.arange(0, D)
     cc = pid_c * BLOCK_DV + tl.arange(0, BLOCK_DV)
+    k0 = pid_s * SPLIT_LEN
+    kmax = tl.max(kvl, axis=0)
+    k1 = tl.minimum(k0 + SPLIT_LEN, kmax)
+    if PREF >= 3:
+        # Program start (DESIGN D39): the loop's hints begin PD tiles in, so the first tiles would
+        # wait on DRAM cold, one after another. Hint the per-key words of tiles 0..PD now and load
+        # tiles 0..PD - 1's flag words; their digit rows are hinted below, after q is sliced.
+        tl.static_assert(PD <= 4)
+        NP: tl.constexpr = BLOCK_N * (1 if PD == 1 else (2 if PD == 2 else 4))
+        NM: tl.constexpr = BLOCK_N * (2 if PD == 1 else (4 if PD <= 3 else 8))
+        mk0 = k0 + tl.arange(0, NM)
+        mon0 = (mk0 < k1) & (tl.arange(0, NM) < (PD + 1) * BLOCK_N)
+        _prefetch_meta(KLSB, KERR, KLOST, VLSB, VBAD, mk0, mon0)
+        pk0 = k0 + tl.arange(0, NP)
+        pon0 = (pk0 < k1) & (tl.arange(0, NP) < PD * BLOCK_N)
+        pkw0 = tl.load(KLOST + pk0, mask=pon0, other=0)
+        pvw0 = tl.load(VBAD + pk0, mask=pon0, other=0)
     qb = tl.load(Q + rows[:, None] * D + dd[None, :], mask=rmask[:, None], other=0)
     qm, qe, qbad = _decode_bf16(qb)
     flag = tl.max(qbad.to(tl.int32), axis=1)
@@ -925,9 +944,8 @@ def _split_program(pid_m, pid_s, pid_c, Q, K, V, KVLEN, ROWS, AM, AE,
     PNRr = tl.full((BLOCK_M, BLOCK_DV), NEG32, tl.int32)
     PNr = tl.zeros((BLOCK_M, BLOCK_DV), tl.int64)
     PNEr = tl.zeros((BLOCK_M, BLOCK_DV), tl.int64)
-    k0 = pid_s * SPLIT_LEN
-    kmax = tl.max(kvl, axis=0)
-    k1 = tl.minimum(k0 + SPLIT_LEN, kmax)
+    if PREF >= 3:
+        _prefetch_planes(KX, KST, VX, VST, VLOST, pk0, pon0, pkw0, pvw0, pid_c * BLOCK_DV, D, DV, SK, SV, PSKIP)
     if TIMERS:
         if USE_TC:
             cA = _clk(kmax + tl.max(qlsb, axis=0).to(tl.int32))
@@ -1260,11 +1278,16 @@ def _ea_combine_kernel(PR, PZ, PZE, PNR, PN, PNE, ORDER, NSPLIT, ROWS, FZ, FN, O
         rows = tl.where(t2, item // NCCB + ar * 0, rows)
         itv = ar * 0 + it
         t2v = itv >= 0
-        rmask = ((ar == 0) & t2v & (itv < cnt2) & ((ar * 0 + tl.program_id(1)) == 0)) | (rmask & (itv < 0))
-        need = tl.load(NEED + rows * NCCB + pid_c, mask=rmask & (itv < 0), other=0)
-        wmask = (rmask & t2v) | (((need == 1) | (need == 2)) & rmask)
+        # A slot's NS2 partials are merged in BLOCK_M lanes (DESIGN D39): lane j takes sub-splits
+        # j, j + BLOCK_M, ..., so the serial merge is BLOCK_M times shorter. ownv is the program's
+        # claim on a slot, per lane; row 0 alone stores.
+        ownv = t2v & (itv < cnt2) & ((ar * 0 + tl.program_id(1)) == 0)
+        rowm = rmask & (itv < 0)
+        rmask = ownv | rowm
+        need = tl.load(NEED + rows * NCCB + pid_c, mask=rowm, other=0)
+        wmask = (ownv & (ar == 0)) | (((need == 1) | (need == 2)) & rowm)
         go = tl.max(wmask.to(tl.int32), axis=0) > 0
-        nsp = tl.where(t2, NS2, NSPLIT)
+        nsp = tl.where(t2, (NS2 + BLOCK_M - 1) // BLOCK_M, NSPLIT)
     cc = pid_c * BLOCK_DV + tl.arange(0, BLOCK_DV)
     if go:
         R = tl.full((BLOCK_M,), NEG, tl.int64)
@@ -1282,22 +1305,25 @@ def _ea_combine_kernel(PR, PZ, PZE, PNR, PN, PNE, ORDER, NSPLIT, ROWS, FZ, FN, O
             if RERUN:
                 # A sub-split item merges its sub-splits in index order: the bits cannot depend on it.
                 s = tl.load(ORDER + tl.minimum(i, NSPLIT - 1), mask=it < 0, other=0)
-                off = tl.where(t2, T2BASE + i * T2CAP + it + ar * 0, s * ROWS + rows)
-                tflag = tl.maximum(tflag, tl.load(FLAG + off * FL_NCB + pid_c // FL_DIV, mask=rmask & t2v, other=0))
+                li = i * BLOCK_M + ar                          # each lane's sub-split
+                off = tl.where(t2, T2BASE + li * T2CAP + it, s * ROWS + rows)
+                lmask = (ownv & (li < NS2)) | rowm
+                tflag = tl.maximum(tflag, tl.load(FLAG + off * FL_NCB + pid_c // FL_DIV, mask=lmask & t2v, other=0))
             else:
                 s = tl.load(ORDER + i)
                 off = s * ROWS + rows
+                lmask = rmask
             if WRITE_NEED:
                 sflag = tl.maximum(sflag, tl.load(FLAG + off * FL_NCB + pid_c // FL_DIV, mask=rmask, other=0))
                 if DEFER:
                     dflag = tl.maximum(dflag, tl.load(DFL + off, mask=rmask, other=0))
-            sR = tl.load(PR + off, mask=rmask, other=NEG)
-            sZ = tl.load(PZ + off, mask=rmask, other=0)
-            sZE = tl.load(PZE + off, mask=rmask, other=0)
+            sR = tl.load(PR + off, mask=lmask, other=NEG)
+            sZ = tl.load(PZ + off, mask=lmask, other=0)
+            sZE = tl.load(PZE + off, mask=lmask, other=0)
             o2 = off[:, None] * DV + cc[None, :]
-            sNR = tl.load(PNR + o2, mask=rmask[:, None], other=NEG)
-            sN = tl.load(PN + o2, mask=rmask[:, None], other=0)
-            sNE = tl.load(PNE + o2, mask=rmask[:, None], other=0)
+            sNR = tl.load(PNR + o2, mask=lmask[:, None], other=NEG)
+            sN = tl.load(PN + o2, mask=lmask[:, None], other=0)
+            sNE = tl.load(PNE + o2, mask=lmask[:, None], other=0)
             nR = tl.maximum(R, sR)
             a1, e1 = _rescale(Z, ZE, nR - R)
             a2, e2 = _rescale(sZ, sZE, nR - sR)
@@ -1314,6 +1340,26 @@ def _ea_combine_kernel(PR, PZ, PZE, PNR, PN, PNE, ORDER, NSPLIT, ROWS, FZ, FN, O
             flag = tl.maximum(flag, tl.max(((tl.abs(N) + NE) >= (1 << 62)).to(tl.int32), axis=1))
         # A sub-split item's split flags live in its own entries, so its combine flag carries them.
         flag = tl.maximum(flag, tflag)
+        if RERUN:
+            if t2:
+                # Merge the lanes into one enclosure (DESIGN D39), the same exact sum of partials.
+                # A lane is below 2^62 in magnitude plus error, so a four-lane sum could wrap: chk
+                # adds the quarters, rounded up, and flags the item when the sum could reach 2^62.
+                gR = tl.max(R, axis=0)
+                a1, e1 = _rescale(Z, ZE, gR - R)
+                chk = tl.sum(((tl.abs(a1) + e1) >> 2) + 1, axis=0) >= (1 << 60)
+                Z = tl.sum(a1, axis=0) + R * 0
+                ZE = tl.sum(e1, axis=0) + R * 0
+                R = gR + R * 0
+                gNR = tl.max(NR, axis=0)                                   # (BLOCK_DV,)
+                b1, f1 = _rescale(N, NE, gNR[None, :] - NR)
+                cn = tl.sum(((tl.abs(b1) + f1) >> 2) + 1, axis=0) >= (1 << 60)
+                N = tl.sum(b1, axis=0)[None, :] + NR * 0
+                NE = tl.sum(f1, axis=0)[None, :] + NR * 0
+                NR = gNR[None, :] + NR * 0
+                fl = tl.maximum(tl.max(flag, axis=0), chk.to(tl.int32))
+                fl = tl.maximum(fl, tl.max(cn.to(tl.int32), axis=0))
+                flag = fl + flag * 0
         has = R > NEG // 2
         chan = NR > NEG // 2
         zunit = R - FZ
@@ -1355,6 +1401,31 @@ def _ea_combine_kernel(PR, PZ, PZE, PNR, PN, PNE, ORDER, NSPLIT, ROWS, FZ, FN, O
 # ---------------------------------------------------------------------------
 # Host wrapper
 # ---------------------------------------------------------------------------
+
+def balanced_splits(progs: int, n: int, sms: int, block_n: int = 64, cap: int = 64,
+                    start: float = 1.0, per_split: float = 0.02) -> int:
+    """KV split count for tier 1 that balances the programs over the SMs (DESIGN D39). One program
+    fills an SM, so the launch takes as long as its list schedule on sms machines: a program costs
+    its tiles plus start (tile times), and a split costs per_split in the combine. progs is the
+    programs per KV split. Only the speed depends on it: any split count gives the same bits."""
+    best, best_s = None, 1
+    for s in range(1, max(1, min(cap, n // block_n)) + 1):
+        sl = max(block_n, -(-n // s))
+        sl = -(-sl // block_n) * block_n
+        ns = -(-n // sl)
+        if ns != s:
+            continue                       # rounding to whole tiles gave a count already tried
+        load = [0.0] * sms
+        for i in range(ns):
+            t = -(-min(sl, n - i * sl) // block_n) + start
+            for _ in range(progs):
+                heapq.heapreplace(load, load[0] + t)
+        cost = max(load) + per_split * ns
+        if best is None or cost < best - 1e-9:
+            best, best_s = cost, s
+    return best_s
+
+
 
 def _bad_np(bits: np.ndarray) -> np.ndarray:
     return ((np.asarray(bits, dtype=np.uint16) >> 7) & 0xFF) == 0xFF          # NaN or inf
@@ -1579,9 +1650,10 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
     hundred keys, so a handful of items spread over the GPU, and any further items over tier 1's
     KV splits. None picks 64; 0 runs every item over tier 1's splits. Same bits when certified.
     prefetch (DESIGN D38): tier 1 with tensor-core P·V hints key tiles ahead into L2. 1 hints the
-    per-key words of the tile prefetch_dist ahead, 2 also the digit rows that tile will load.
-    None picks 2 on NVIDIA GPUs and 0 elsewhere (the CPU interpreter has no PTX). A hint changes
-    no value, so no bit.
+    per-key words of the tile prefetch_dist ahead, 2 also the digit rows that tile will load, and
+    3 also hints the split's first tiles when the program starts (DESIGN D39). None picks 3 on
+    NVIDIA GPUs for row blocks under 16 rows (decode) and 0 elsewhere: verify blocks were slower
+    with it in run 1137, and the CPU interpreter has no PTX. A hint changes no value, so no bit.
     Returns (OUT int32 (R, dv) or
     (G, R, dv), split_flags, combine_flags), all on the device; flags are per flattened row."""
     batched = Qt.dim() == 3
@@ -1701,9 +1773,10 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
 
     # L2 prefetch (DESIGN D38): tier 1 with tensor-core P·V, on NVIDIA only (inline PTX).
     nvidia = dev.type == "cuda" and torch.version.hip is None
-    pref = (2 if nvidia else 0) if prefetch is None else int(prefetch)
+    pref = (3 if nvidia and block_m < 16 else 0) if prefetch is None else int(prefetch)
     pref = pref if (use_tc and use_tc_pv and nvidia) else 0
-    assert pref in (0, 1, 2)
+    assert pref in (0, 1, 2, 3)
+    assert 1 <= int(prefetch_dist) <= 4
 
     def pskip(bm, rerun):
         # 0 off, 1 per-key plane loads (D35), 2 also per-tile plane MMAs (D36). Tier 1 only.

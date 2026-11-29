@@ -2239,6 +2239,78 @@ Same-run A/B at matching split counts (ms):
   0.360, B=8 16K 1.605 against 1.671). The small decode shapes fit in L2; verify B=8 16K does not,
   so L2 residency does not explain verify. `s1` (which has the prefetch on) wins verify B=8 16K.
 
+## D39. Program-start prefetch, balanced splits, and a laned tier-2 combine
+
+Run 1137 left decode B=32 4K at 2.15×, 0.053 ms over the bar, and the prefetch slower than no
+prefetch on verify (D38).
+
+**Cold program starts.** Program time is linear in tiles. Two B=32 profiles (10.7 and 42.7 tiles
+per program) give, per program:
+
+| run | µs per tile | µs at zero tiles |
+|---|---|---|
+| 1136 (no prefetch) | 8.6 | 8.1 |
+| 1137 (prefetch) | 7.3 | 17.7 |
+
+D38 made each tile 1.4 µs cheaper but the fixed part 9.6 µs dearer. The prologue and epilogue
+clocks account for only 1.6 µs of it. The likely cause is that the loop's hints begin `PD` tiles
+in, so tiles 0 to `PD - 1` are never hinted, and iteration 0 loads tile `PD`'s flag words from
+DRAM synchronously. At 11 tiles per program that fixed part is 19% of it. This is inferred from
+two points per run, not measured directly; run 1138 tests it.
+
+**`PREF` 3** (the new default for row blocks under 16 rows):
+- Before q is loaded, the program hints the per-key words of tiles 0 to `PD` and loads the flag
+  words of tiles 0 to `PD - 1` (one vector load of up to `4 * 64` words).
+- After q is sliced, it hints those tiles' digit rows, masked as D38 masks them.
+- The loop's own hints are unchanged. `_prefetch_meta` now takes a vector longer than one tile
+  (its `VBAD` hint is one per 128 keys). `PD` is at most 4.
+
+**Off for verify.** `launch(prefetch=None)` now picks 0 for 16-row blocks, where mode 2 was 3–6%
+slower. The cost on small decode shapes (0–4%) is left as is.
+
+**Tier-2 combine in lanes.** A sub-split item merged its `NS2` partials one after another (12 µs
+for 32 of them, 23 for 64). The combine program has 4 rows and a sub-split item used only row 0.
+Now lane `j` merges sub-splits `j, j + 4, ...`, and the 4 lanes are then rescaled to one exponent
+and summed, so the serial chain is a quarter as long.
+- The merged interval encloses the same exact sum, so a certified result is the same bits.
+- Each lane is below 2^62 by the existing check, so a 4-lane sum could wrap. The merge adds the
+  quarters, rounded up, and flags the item when the sum could reach 2^62.
+
+**Balanced splits.** `balanced_splits(progs, n, sms)` picks the KV split count by list-scheduling
+the programs on the SMs. One program fills an SM, so a launch lasts as long as that schedule.
+1536 programs on 188 SMs (B=32 4K at 6 splits) is 8.17 waves, and the last is nearly empty.
+A program costs its tiles plus `start` tile times, and the answer depends on `start`:
+
+| shape | `start` 0.2 | `start` 1.0 |
+|---|---|---|
+| B=1 64K | 47 | 23 |
+| B=8 16K | 24 | 15 |
+| B=32 4K | 8 | 5 |
+| B=32 16K | 8 | 8 |
+
+It is a bench option only (`b` is `start` 1.0, `bs` is 0.2). `launch` still takes `splits`.
+
+**Checks.**
+- `test_tier2_subsplits_give_the_same_bits` now also runs 1100 keys (9 sub-splits: lanes of 3, 2,
+  2 and 2), besides 300 (3 sub-splits: one empty lane). Breaking the lane sum, or dropping the last
+  sub-split, fails all four cases.
+- `test_l2_prefetch_keeps_pv_bits` adds mode 3 at distances 1 to 4 and the new default. The
+  interpreter has no PTX, so on the CPU it only checks the plumbing; the GPU test stage is the real
+  check.
+- `test_balanced_splits` checks the split counts are realizable.
+- All 31 `sm120_compile_check` builds pass. tcpv m2 128/8 spills 76 B (72 B without the start
+  hints), tcpv m16 128/8 with the prefetch off spills 836 B, and the tier-2 combine is at 80
+  registers (78 before).
+
+**Bench.** New tokens: `p3` (mode 3 forced, for verify), `pn` (mode 2), `pd1` and `pd3` (distance
+1 and 3), `b` and `bs`. They replace `pm`, `x2p0`, `hp0` and the deferred cross-checks `dsx2` and
+64/8 `ds`. The profile gains B=32 4K at `b`. The test stage cap goes to 2000 s and the profile
+stage to 1800 s: both timed out once in run 1137.
+
+Expected: if the fixed cost falls from 17.7 µs to about 8 µs, B=32 4K tier 1 drops about 9%, or
+0.06 ms. The lanes save 5–8 µs of the tier-2 combine. Together that is more than the 0.053 ms
+missing, but neither is measured.
+
 ## Open questions
 
 - **Q1. Real activations.** How wide must the score, Z and N windows be on real model

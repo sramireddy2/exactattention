@@ -288,10 +288,10 @@ def test_zero_digit_planes_skipped_without_changing_bits(block_m):
 @pytest.mark.parametrize("block_m", [2, 16])
 def test_l2_prefetch_keeps_pv_bits(block_m):
     """DESIGN D38: tier 1's L2 prefetch of the tiles ahead is a hint, so every mode of it (off,
-    per-key words, words and digit rows) must give the same bits, flags and P·V partials. The keys
+    per-key words, words and digit rows, plus program-start hints (D39)) must give the same bits, flags and P·V partials. The keys
     mix skippable planes (D35) and lost V elements (D33), so the prefetch masks matter, and each
     KV split spans several 32-key tiles, so the prefetch distance does. On NVIDIA the default must
-    be mode 2; elsewhere (the CPU interpreter) launch turns it off."""
+    be mode 3 for row blocks under 16 rows and off for 16 (D39); the CPU interpreter turns it off."""
     import torch
 
     from exactattn.triton_kernels import _LAST_DEBUG, launch, tc_slices, tc_v_slices
@@ -327,8 +327,8 @@ def test_l2_prefetch_keeps_pv_bits(block_m):
     mode, base = run(0)
     assert mode == 0
     mode, dflt = run(None)
-    assert mode == (2 if nvidia else 0)
-    for pf, dist in ((1, 2), (2, 2), (2, 1), (2, 3)):
+    assert mode == (3 if nvidia and block_m < 16 else 0)
+    for pf, dist in ((1, 2), (2, 2), (2, 1), (2, 3), (3, 1), (3, 2), (3, 3), (3, 4)):
         mode, got = run(pf, dist)
         assert mode == (pf if nvidia else 0)
         for a_, b_ in zip(base, got):
@@ -928,17 +928,20 @@ def torch_equal(a, b):
     return torch.equal(a.cpu(), b.cpu())
 
 
+@pytest.mark.parametrize("n", [300, 1100])
 @pytest.mark.parametrize("defer", [False, "row"])
-def test_tier2_subsplits_give_the_same_bits(defer):
+def test_tier2_subsplits_give_the_same_bits(defer, n):
     """DESIGN D37: tier 2 runs its first work items as sub-splits of 128 keys into a side region,
     and the rest over tier 1's KV splits. All sub-split (cap 64), none (cap 0) and mixed (cap 2)
-    must give the same flags and the same certified bits, which equal the reference."""
+    must give the same flags and the same certified bits, which equal the reference. The tier-2
+    combine merges a slot's sub-splits in four lanes (DESIGN D39): 300 keys leave a lane empty, and
+    1100 keys give lanes of three and two."""
     import torch
 
     from exactattn.triton_kernels import _LAST_DEBUG, launch, tc_slices, tc_v_slices
 
-    rng = np.random.default_rng(zlib.crc32(f"subsplit/{defer}".encode()))
-    d, dv, R, n = 64, 64, 8, 300
+    rng = np.random.default_rng(zlib.crc32((f"subsplit/{defer}" if n == 300 else f"subsplit/{defer}/{n}").encode()))
+    d, dv, R = 64, 64, 8
     Q, K, V = bf16(rng, (R, d), "normal"), bf16(rng, (n, d), "normal"), bf16(rng, (n, dv), "wide")
     kv_len = rng.integers(n // 2, n + 1, size=R).astype(np.int32)
     kv_len[0] = n
@@ -961,7 +964,7 @@ def test_tier2_subsplits_give_the_same_bits(defer):
     assert sub0[0] == 0 and cnt > 2, (sub0, cnt)       # not vacuous: the mixed run has old-path items
     for cap in (None, 2):
         got, fg, cnt_, sub = run(cap)
-        assert sub[1] == 3 and sub[2] == 128, sub      # 300 keys: 3 sub-splits of 128
+        assert sub[1] == -(-n // 128) and sub[2] == 128, sub      # sub-splits of 128 keys
         assert cnt_ == cnt
         assert np.array_equal(fg, fo), (cap, fg, fo)
         ok = fo == 0
@@ -970,6 +973,23 @@ def test_tier2_subsplits_give_the_same_bits(defer):
     for r in np.flatnonzero(fo == 0):
         L = int(kv_len[r])
         assert np.array_equal(old[r], attention_row(Q[r], K[:L], V[:L], alpha)), r
+
+
+def test_balanced_splits():
+    """DESIGN D39: the split count that balances programs over the SMs is realizable and cheap to
+    schedule, for small and large steps. It only changes speed: splits never change bits."""
+    from exactattn.triton_kernels import balanced_splits
+
+    for progs, n, sms in ((8, 65536, 188), (64, 16384, 188), (256, 4096, 188), (8, 1024, 188), (1, 64, 188),
+                          (3, 100, 2), (1, 1, 2)):
+        s = balanced_splits(progs, n, sms)
+        assert 1 <= s <= max(1, min(64, n // 64))
+        sl = -(-max(64, -(-n // s)) // 64) * 64
+        assert -(-n // sl) == s, (progs, n, s)              # the split length gives this count
+    assert balanced_splits(1, 64, 188) == 1
+    # One program per split and fewer splits than SMs: the longest program bounds the step, so more
+    # splits than 1 always pay.
+    assert balanced_splits(1, 65536, 188) > 1
 
 
 @pytest.mark.parametrize("mode", ["int64", "tcpv"])
