@@ -115,9 +115,9 @@ times:
 | 2 | verify B=8, 4K | 0.037 | 0.512 | 14.0× | no |
 | 2 | verify B=8, 16K | 0.363 | 1.563 | 4.3× | yes |
 
-Goal 1 is met on all four shapes by one config: tier 1 with `balanced_splits` (a bench option,
-not yet the default; see DESIGN D39, run 1138). The margin at B=32 4K is 2%, about the
-run-to-run spread. Goal 2 is met on one of four shapes.
+Goal 1 is met on all four shapes by one config: 128-channel, 8-warp tiles with the KV split count
+`launch` now picks by default (DESIGN D40; run 1138 measured it as a bench option). The margin at
+B=32 4K is 2%, about the run-to-run spread. Goal 2 is met on one of four shapes.
 
 ## Roadmap
 

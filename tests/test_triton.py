@@ -992,6 +992,73 @@ def test_balanced_splits():
     assert balanced_splits(1, 65536, 188) > 1
 
 
+def test_balanced_splits_matches_a_plain_list_schedule():
+    """DESIGN D40: balanced_splits groups machines by load; the answer is the one a program-by-program
+    list schedule gives, also for lengths that are not whole tiles."""
+    import heapq
+
+    from exactattn.triton_kernels import balanced_splits, default_splits
+
+    def plain(progs, n, sms, block_n, cap=64):
+        best, best_s = None, 1
+        for s in range(1, max(1, min(cap, n // block_n)) + 1):
+            sl = -(-max(block_n, -(-n // s)) // block_n) * block_n
+            ns = -(-n // sl)
+            if ns != s:
+                continue
+            load = [0.0] * sms
+            for i in range(ns):
+                t = -(-min(sl, n - i * sl) // block_n) + 1.0
+                for _ in range(progs):
+                    heapq.heapreplace(load, load[0] + t)
+            cost = max(load) + 0.02 * ns
+            if best is None or cost < best - 1e-9:
+                best, best_s = cost, s
+        return best_s
+
+    for progs, n, sms in ((8, 65536, 188), (64, 16384, 188), (256, 4096, 188), (256, 16384, 188), (8, 1024, 188),
+                          (8, 4096, 188), (3, 4097, 7), (5, 2000, 16), (1, 100, 2), (2, 1, 2), (30, 3001, 13)):
+        for bn in (32, 64):
+            assert balanced_splits(progs, n, sms, bn) == plain(progs, n, sms, bn), (progs, n, sms, bn)
+            up = -(-n // bn) * bn
+            s = default_splits(progs, n, sms, bn, True)
+            sl = -(-max(bn, -(-n // s)) // bn) * bn
+            assert s == balanced_splits(progs, up, sms, bn) and -(-n // sl) == -(-up // sl) == s, (progs, n, sms, bn)
+    # The counts run 1138 measured on the goal shapes (188 SMs).
+    assert [balanced_splits(*a, 188) for a in ((8, 65536), (64, 16384), (256, 4096), (256, 16384))] == [23, 15, 5, 8]
+
+
+@pytest.mark.parametrize("use_tc_pv,num_warps", [(True, 8), (True, 4), (False, 8)])
+def test_default_splits_give_the_same_bits(use_tc_pv, num_warps):
+    """DESIGN D40: launch(splits=None) picks the KV split count, balanced for 8-warp tensor-core P·V
+    and four programs per SM otherwise, and the result has the bits of any other count."""
+    import torch
+    from exactattn.triton_kernels import _LAST_DEBUG, _sm_count, default_splits, launch, tc_slices, tc_v_slices
+
+    rng = np.random.default_rng(40)
+    d, R, n, dv = 64, 4, 1100, 32
+    Q, K, V = bf16(rng, (R, d), "normal"), bf16(rng, (n, d), "normal"), bf16(rng, (n, dv), "normal")
+    dev = torch.device(DEVICE)
+    KL = torch.full((R,), n, dtype=torch.int32, device=dev)
+    alpha = default_alpha(d)
+
+    def t16(x):
+        return torch.from_numpy(np.ascontiguousarray(x).view(np.int16)).to(dev)
+
+    kw = dict(block_m=4, block_n=64, block_dv=dv, num_warps=num_warps, k_tc=tc_slices(K, 4, dev),
+              v_tc=tc_v_slices(V, 3, dev) if use_tc_pv else None)
+    res = []
+    for splits in (None, 1, 3):
+        OUT, FL, OF = launch(t16(Q), t16(K), t16(V), KL, n, alpha, splits=splits, **kw)
+        if splits is None:
+            want = default_splits(1, n, _sm_count(dev), 64, use_tc_pv and num_warps >= 8)
+            assert _LAST_DEBUG["nsplit"] == want
+        res.append((OUT.cpu().numpy(), (FL.amax(dim=(0, 2)) > 0).cpu().numpy() | (OF.amax(dim=1) > 0).cpu().numpy()))
+    for o, f in res[1:]:
+        both = ~(res[0][1] | f)
+        assert both.any() and np.array_equal(o[both], res[0][0][both])
+
+
 @pytest.mark.parametrize("mode", ["int64", "tcpv"])
 def test_step_runs_no_fill_or_reduction_ops(mode):
     """A decode step is the split and combine kernels (plus tier 2's two) and buffer allocation:

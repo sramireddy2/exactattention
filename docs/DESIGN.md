@@ -2382,6 +2382,40 @@ the saving is at the program start.
 in the combine and the two tier-2 launches, against a budget of 0.110 ms, so both have to shrink:
 load waits are 53–55% of a 16-row tile. No change measured so far is close to that.
 
+## D40. Balanced splits are the default
+
+Run 1138 met goal 1 with the KV split count `balanced_splits` picks, and missed it on two of four
+shapes with the bench's old count (D39). `launch` had a fixed default of 4 splits, so every caller
+chose its own.
+
+- `launch(splits=None)` and `attention_triton(splits=None)`, now the default, choose the count:
+  - with tensor-core P·V, 8 or more warps and no register cap, one program fills an SM, and
+    `balanced_splits` (`start` 1.0) picks it;
+  - otherwise the old bench rule: about four programs per SM, and splits of 256 keys or more. Those
+    kernels can run several programs per SM, and balanced counts were never measured on them.
+- A given `splits` is used as before. The count never changes a bit (SPEC §5.3).
+- The tile shape is still the caller's: the measured one is `block_dv=128`, `num_warps=8`,
+  `block_n=64`. `launch`'s own defaults (32, 4, 16) keep the old rule.
+
+**Host cost.** A decode step adds a key, so the count is asked for at every step. `balanced_splits`
+now groups machines by load instead of placing programs one at a time: 0.03–0.09 ms for a new key
+on the goal shapes, about 1 µs when cached. `launch` rounds the length up to whole tiles first, which
+gives the same split length, so a new key comes once per 64 tokens.
+
+**Checks.**
+- `test_balanced_splits_matches_a_plain_list_schedule` compares it with the D39 code over lengths
+  that are not whole tiles, checks the rounding, and pins the four counts run 1138 measured (23, 15,
+  5, 8).
+- `test_default_splits_give_the_same_bits` checks the default's count and that certified rows match
+  1 and 3 splits, for tcpv at 8 and 4 warps and for tc. It is in the GPU test stage.
+- All 201 tests pass under the CPU interpreter, all 31 `sm120_compile_check` builds pass (the
+  kernels are unchanged), and every tcpv bench config runs on the CPU with 0 wrong rows.
+
+**Bench.** The plain configs now use the default, so the 128/8 row is run 1138's `b`. `old` is the
+count before D40, and `h` and `x2` are still half and twice it. Dropped: `b`, `bs`, `bpn`, `x2pn`,
+`hpn`, `x2pd1` and `x2pd3`, all settled by run 1138; added: `pn` and `old`. The profile runs the
+eight goal shapes at the default, and B=32 4K at `x2`.
+
 ## Open questions
 
 - **Q1. Real activations.** How wide must the score, Z and N windows be on real model

@@ -32,14 +32,14 @@ import bench_vs_flashinfer as bench  # noqa: E402
 from exactattn.triton_kernels import _LAST_DEBUG  # noqa: E402
 
 # (T, B, n, mode, block_dv, num_warps, block_m, block_n, sq, variant). variant is the bench's
-# A/B suffix (x2 = twice the KV splits, h = half, s1 = pipelining depth 1) or None. The first
-# four are the decode speed-goal shapes (README) at the config that won them in run 1133. The
-# rest are the plain configs that earlier runs' DESIGN entries compare against.
-CASES = [(1, 32, 4096, "tcpv", 128, 8, None, 64, 4, "x2"), (1, 32, 4096, "tcpv", 128, 8, None, 64, 4, "b"),
-         (1, 32, 16384, "tcpv", 128, 8, None, 64, 4, "x2"),
-         (1, 8, 16384, "tcpv", 128, 8, None, 64, 4, "x2"), (1, 1, 65536, "tcpv", 128, 8, None, 64, 4, "h"),
-         (1, 8, 16384, "tcpv", 128, 8, None, 64, 4, None), (1, 1, 16384, "tcpv", 128, 8, None, 64, 4, None),
-         (8, 1, 16384, "tcpv", 128, 8, None, 64, 4, None), (8, 8, 4096, "tcpv", 128, 8, None, 64, 4, None)]
+# A/B suffix (x2 = twice the KV splits of before D40, h = half, s1 = pipelining depth 1) or None,
+# the default. The first four are the decode speed-goal shapes (README), and the next four the
+# verify ones. The last repeats the config earlier runs' DESIGN entries compare against.
+CASES = [(1, 32, 4096, "tcpv", 128, 8, None, 64, 4, None), (1, 32, 16384, "tcpv", 128, 8, None, 64, 4, None),
+         (1, 8, 16384, "tcpv", 128, 8, None, 64, 4, None), (1, 1, 65536, "tcpv", 128, 8, None, 64, 4, None),
+         (8, 1, 4096, "tcpv", 128, 8, None, 64, 4, None), (8, 1, 16384, "tcpv", 128, 8, None, 64, 4, None),
+         (8, 8, 4096, "tcpv", 128, 8, None, 64, 4, None), (8, 8, 16384, "tcpv", 128, 8, None, 64, 4, None),
+         (1, 32, 4096, "tcpv", 128, 8, None, 64, 4, "x2")]
 MARK = "<!-- case {} -->"
 
 

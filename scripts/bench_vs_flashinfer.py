@@ -45,7 +45,7 @@ import torch.nn.functional as F
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from exactattn import default_alpha  # noqa: E402
-from exactattn.triton_kernels import _LAST_DEBUG, balanced_splits, launch, tc_slices_device, tc_v_slices_device  # noqa: E402
+from exactattn.triton_kernels import _LAST_DEBUG, default_splits, launch, tc_slices_device, tc_v_slices_device  # noqa: E402
 
 HQ, HKV, D = 16, 8, 128
 DEV = os.environ.get("EA_BENCH_DEVICE", "cuda")   # "cpu" + TRITON_INTERPRET=1 for a smoke test
@@ -58,14 +58,14 @@ PAGE = 16
 # old one. sq is q's digit count: 4 (D18), 3 the old one. regs 128 caps the split kernel's
 # registers (with pipelining depth 1, so two 8-warp programs fit an SM; DESIGN D21); None is
 # Triton's choice (255); "s1" is pipelining depth 1 at 255 registers (half the shared memory, so
-# more L1 for spills), "h" half and "x2" twice the KV splits, all diagnostics (DESIGN D25, D26);
+# more L1 for spills), all diagnostics (DESIGN D25, D26). The KV split count is launch's default,
+# balanced splits (D40); "old" is the count before D40 (about four programs per SM), "h" half of
+# that and "x2" twice it;
 # "d" defers the windowed score recompute to tier 2 (which reruns the whole row), "ds" defers it
 # with tier 2 rerunning only the deferred splits, and "dsx2" is "ds" at twice the splits (D28);
 # "w" recomputes every uncertified tile whole instead of by key column (D30).
 # A "p0" suffix turns tier 1's L2 prefetch off, "pm" keeps only its per-key words, "pn" leaves out
-# the program-start hints, "p3" forces them all (D38, D39), and "pd1"/"pd3" use distance 1 or 3;
-# "x2pn" and "hpn" are the A/Bs of "x2" and "h". "b" picks the KV splits that balance the programs
-# over the SMs (balanced_splits, D39), and "bs" does so assuming cheap program starts.
+# the program-start hints, "p3" forces them all (D38, D39), and "pd1"/"pd3" use distance 1 or 3.
 # The last configs are A/Bs, and cross-checks that none of these choices can change bits.
 CONFIGS = {"int64": [(32, 4, None, "int", 16, 4, None), (32, 4, None, "f64", 16, 4, None)],
            "tc": [(32, 4, None, "int", 16, 4, None), (64, 8, None, "int", 16, 4, None),
@@ -78,10 +78,8 @@ CONFIGS = {"int64": [(32, 4, None, "int", 16, 4, None), (32, 4, None, "f64", 16,
                     (128, 8, None, "int", 64, 4, "h"), (128, 8, None, "int", 64, 4, "x2"),
                     (128, 8, None, "int", 64, 4, "d"), (128, 8, None, "int", 64, 4, "ds"),
                     (128, 8, None, "int", 64, 4, "w"), (128, 8, None, "int", 64, 4, "p0"),
-                    (128, 8, None, "int", 64, 4, "p3"), (128, 8, None, "int", 64, 4, "b"),
-                    (128, 8, None, "int", 64, 4, "bs"), (128, 8, None, "int", 64, 4, "bpn"), (128, 8, None, "int", 64, 4, "x2pn"),
-                    (128, 8, None, "int", 64, 4, "hpn"), (128, 8, None, "int", 64, 4, "x2pd1"),
-                    (128, 8, None, "int", 64, 4, "x2pd3")]}
+                    (128, 8, None, "int", 64, 4, "p3"), (128, 8, None, "int", 64, 4, "pn"),
+                    (128, 8, None, "int", 64, 4, "old")]}
 
 
 def time_step(fn, iters: int, warmup: int = 3):
@@ -239,13 +237,14 @@ class Case:
         bm = block_m or min(16, 1 << max(0, (r_seg - 1).bit_length()))
         ncb = D // block_dv
         progs = G * -(-r_seg // bm) * ncb
-        splits = int(max(1, min(n // 256, -(-4 * sms // progs))))
-        if regs == "h":
-            splits = max(1, splits // 2)
+        splits = None                                                       # launch's default (D40)
+        old = default_splits(progs, n, sms, block_n, False)                 # the count before D40
+        if regs == "old":
+            splits = old
+        elif regs == "h":
+            splits = max(1, old // 2)
         elif regs == "x2":
-            splits = min(max(1, n // 128), 2 * splits)
-        elif regs in ("b", "bs"):
-            splits = balanced_splits(progs, n, sms, block_n, start=1.0 if regs == "b" else 0.2)
+            splits = min(max(1, n // 128), 2 * old)
         kw = dict(splits=splits, block_m=block_m, block_n=block_n, block_dv=block_dv,
                   num_warps=num_warps, exp2=exp2, timers=timers, defer_scores=defer, col_fallback=colf,
                   prefetch=pf, prefetch_dist=pd)
@@ -370,7 +369,7 @@ def main():
     lines.insert(4, "Exact cells: `ms mode [block_dv/num_warps/mBLOCK_M/exp2/nBLOCK_N/qSQ rREGS spillBYTES]` for the fastest tile config.")
     lines.insert(5, "")
     if all_cfg:
-        lines += ["", "All exact configs (the A/Bs: m16 = padded rows, f64 = float64 exp2, n32 = 32-key tiles, q3 = 3 q digits, r128 = 128-register cap, s1 = pipelining depth 1, h = half and x2 = twice the KV splits, d = windowed score recompute deferred to tier 2 (whole rows rerun), ds = deferred with only the deferred splits rerun, dsx2 = ds at twice the splits, w = uncertified tiles recomputed whole instead of by key column):", ""]
+        lines += ["", "All exact configs (the A/Bs: m16 = padded rows, f64 = float64 exp2, n32 = 32-key tiles, q3 = 3 q digits, r128 = 128-register cap, s1 = pipelining depth 1, old = the KV split count before DESIGN D40, h = half and x2 = twice that, d = windowed score recompute deferred to tier 2 (whole rows rerun), ds = deferred with only the deferred splits rerun, dsx2 = ds at twice the splits, w = uncertified tiles recomputed whole instead of by key column):", ""]
         lines += [f"- {c}" for c in all_cfg]
     if errors:
         lines += ["", "Backend errors (first per backend and error type):", ""]

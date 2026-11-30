@@ -23,6 +23,7 @@ SYCL within 4 ulp, numpy too); exp2="f64" uses that path for every tile.
 
 from __future__ import annotations
 
+import functools
 import heapq
 
 import numpy as np
@@ -1402,12 +1403,27 @@ def _ea_combine_kernel(PR, PZ, PZE, PNR, PN, PNE, ORDER, NSPLIT, ROWS, FZ, FN, O
 # Host wrapper
 # ---------------------------------------------------------------------------
 
+def _makespan(sms: int, a: float, m: int, b: float, k: int) -> float:
+    """Length of the list schedule of m jobs of length a, then k of length b, on sms machines."""
+    q, r = divmod(m, sms)
+    heap = [(q * a, sms - r)] + ([((q + 1) * a, r)] if r else [])   # (level, machines at that level)
+    top = heap[-1][0] if m else 0.0
+    while k > 0:
+        lvl, c = heapq.heappop(heap)
+        t = min(c, k)
+        k -= t
+        heapq.heappush(heap, (lvl + b, t))
+        top = max(top, lvl + b)
+    return top
+
+
+@functools.lru_cache(maxsize=1024)
 def balanced_splits(progs: int, n: int, sms: int, block_n: int = 64, cap: int = 64,
                     start: float = 1.0, per_split: float = 0.02) -> int:
-    """KV split count for tier 1 that balances the programs over the SMs (DESIGN D39). One program
-    fills an SM, so the launch takes as long as its list schedule on sms machines: a program costs
-    its tiles plus start (tile times), and a split costs per_split in the combine. progs is the
-    programs per KV split. Only the speed depends on it: any split count gives the same bits."""
+    """KV split count for tier 1 that balances the programs over the SMs (DESIGN D39, D40). One
+    program fills an SM, so the launch takes as long as its list schedule on sms machines: a program
+    costs its tiles plus start (tile times), and a split costs per_split in the combine. progs is
+    the programs per KV split. Only the speed depends on it: any split count gives the same bits."""
     best, best_s = None, 1
     for s in range(1, max(1, min(cap, n // block_n)) + 1):
         sl = max(block_n, -(-n // s))
@@ -1415,16 +1431,21 @@ def balanced_splits(progs: int, n: int, sms: int, block_n: int = 64, cap: int = 
         ns = -(-n // sl)
         if ns != s:
             continue                       # rounding to whole tiles gave a count already tried
-        load = [0.0] * sms
-        for i in range(ns):
-            t = -(-min(sl, n - i * sl) // block_n) + start
-            for _ in range(progs):
-                heapq.heapreplace(load, load[0] + t)
-        cost = max(load) + per_split * ns
+        last = -(-(n - (ns - 1) * sl) // block_n) + start
+        cost = _makespan(sms, sl // block_n + start, (ns - 1) * progs, last, progs) + per_split * ns
         if best is None or cost < best - 1e-9:
             best, best_s = cost, s
     return best_s
 
+
+def default_splits(progs: int, n: int, sms: int, block_n: int, balanced: bool) -> int:
+    """launch's KV split count when the caller gives none (DESIGN D40). balanced is for kernels whose
+    one program fills an SM; the others get about four programs per SM, and splits of 256 keys or
+    more. n is rounded up to whole tiles, which gives the same split length, so a decode step that
+    adds one key usually finds its count cached."""
+    if balanced:
+        return balanced_splits(progs, -(-max(n, 1) // block_n) * block_n, sms, block_n)
+    return int(max(1, min(n // 256, -(-4 * sms // progs))))
 
 
 def _bad_np(bits: np.ndarray) -> np.ndarray:
@@ -1612,7 +1633,8 @@ def _exp2_table_dev(dev):
     return _EXP2_TABLES[key]
 
 
-def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int = 4, block_m: int | None = None,
+def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int | None = None,
+           block_m: int | None = None,
            block_n: int = 16, block_dv: int = 32, merge_order=None, exp2_margin: float = 2.0 ** -26,
            q_tc=None, k_tc=None, tc_fallback: bool = True, v_tc=None, sw: int = 5, pv_tier2: bool = True,
            sq: int = 4, num_warps: int = 4, exp2: str = "int", num_stages: int | None = None,
@@ -1633,6 +1655,9 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
     2 query heads per KV head then runs 2-row blocks, and the tensor-core paths fill the 16 MMA rows
     with digit slices instead of padding (DESIGN D14). exp2="int" computes weights with integer
     exp2 and float64 only for tiles it cannot certify (DESIGN D15); "f64" uses float64 throughout.
+    splits is the number of KV splits. None balances the programs over the SMs when one program
+    fills an SM (tensor-core P·V, 8 or more warps and no register cap; balanced_splits, DESIGN D40),
+    and else aims for four programs per SM. Same bits for any count.
     defer_scores (DESIGN D28) moves the windowed score recompute out of tier 1: a row with an
     uncertified tensor-core score is rerun by tier 2, one row per program; True or "row" reruns
     the whole row, "split" only the KV splits it was deferred in. It needs tensor-core scores and
@@ -1679,6 +1704,11 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
         # The CPU interpreter does not enforce this. The tile size cannot change the output
         # (SPEC §5.3), so raising it is free.
         block_n = max(block_n, 32)
+    if splits is None:
+        progs_per_split = G * triton.cdiv(r_seg, block_m) * (dv // block_dv)
+        splits = default_splits(progs_per_split, maxlen, _sm_count(dev), block_n,
+                                v_tc is not None and num_warps >= 8 and maxnreg is None)
+    assert splits >= 1
     split_len = max(block_n, -(-max(maxlen, 1) // splits))
     split_len = -(-split_len // block_n) * block_n
     nsplit = max(1, -(-max(maxlen, 1) // split_len))
@@ -1865,7 +1895,7 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
     return (OUT.view(G, r_seg, dv) if batched else OUT), FL, OF
 
 
-def attention_triton(q_bits, k_bits, v_bits, alpha, kv_len, out: str = "bf16", splits: int = 4,
+def attention_triton(q_bits, k_bits, v_bits, alpha, kv_len, out: str = "bf16", splits: int | None = None,
                      block_m: int | None = None, block_n: int = 16, block_dv: int | None = None,
                      merge_order=None, device: str = "cpu", fallback: bool = True,
                      exp2_margin: float = 2.0 ** -26, use_tc: bool = False, sq: int = 4, sk: int = 4,
