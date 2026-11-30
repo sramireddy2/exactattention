@@ -101,22 +101,23 @@ time divided by FlashInfer's.
    goal covers every verify shape with n ≥ 4K, L2-resident ones included. Verify is the step
    speculative decoding adds, and its gap is largest on the small shapes.
 
-Status as of run 1137 (DESIGN D38), the current code. D38 made the large decode steps 7–16%
-faster than run 1136. Ratios are the bench's, from unrounded times:
+Status as of run 1138 (DESIGN D39), the current code. Ratios are the bench's, from unrounded
+times:
 
 | goal | shape | FlashInfer (ms) | exact (ms) | ratio | met |
 |---|---|---|---|---|---|
-| 1 | decode B=1, 64K | 0.187 | 0.359 | 1.92× | yes |
-| 1 | decode B=8, 16K | 0.359 | 0.695 | 1.94× | yes |
-| 1 | decode B=32, 4K | 0.359 | 0.771 | 2.15× | no |
-| 1 | decode B=32, 16K | 1.406 | 2.585 | 1.84× | yes |
-| 2 | verify B=1, 4K | 0.013 | 0.089 | 7.1× | no |
-| 2 | verify B=1, 16K | 0.021 | 0.338 | 16.2× | no |
-| 2 | verify B=8, 4K | 0.033 | 0.511 | 15.3× | no |
-| 2 | verify B=8, 16K | 0.363 | 1.561 | 4.3× | yes |
+| 1 | decode B=1, 64K | 0.188 | 0.337 | 1.8× | yes |
+| 1 | decode B=8, 16K | 0.359 | 0.646 | 1.8× | yes |
+| 1 | decode B=32, 4K | 0.359 | 0.704 | 1.96× | yes |
+| 1 | decode B=32, 16K | 1.406 | 2.444 | 1.7× | yes |
+| 2 | verify B=1, 4K | 0.013 | 0.086 | 6.8× | no |
+| 2 | verify B=1, 16K | 0.022 | 0.293 | 13.6× | no |
+| 2 | verify B=8, 4K | 0.037 | 0.512 | 14.0× | no |
+| 2 | verify B=8, 16K | 0.363 | 1.563 | 4.3× | yes |
 
-Goal 1 is met on three of four shapes. B=32 4K needs about 0.05 ms less, which is about what tier 2
-takes there. Tier 1 plus its combine is 1.97× on its own (DESIGN D38, run 1137).
+Goal 1 is met on all four shapes by one config: tier 1 with `balanced_splits` (a bench option,
+not yet the default; see DESIGN D39, run 1138). The margin at B=32 4K is 2%, about the
+run-to-run spread. Goal 2 is met on one of four shapes.
 
 ## Roadmap
 

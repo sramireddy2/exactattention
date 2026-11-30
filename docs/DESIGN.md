@@ -2311,6 +2311,77 @@ Expected: if the fixed cost falls from 17.7 µs to about 8 µs, B=32 4K tier 1 d
 0.06 ms. The lanes save 5–8 µs of the tier-2 combine. Together that is more than the 0.053 ms
 missing, but neither is measured.
 
+### Run 1138 (jobs 16312860, 16363220, 16370723): goal 1 is met on all four shapes
+
+Code c75de16 on the RTX PRO 6000 (node atl1-1-03-020-2-0, free embers tier). Fixture ALL MATCH
+and the 37 selected GPU tests pass, mode 3 and the laned combine among them. The test stage,
+`decode_b1` and `verify_t8` each hit one time cap and passed on the second attempt. The only
+uncertified rows are 9 in the deferred `ds` A/B (4 at decode B=32, 5 in verify), as in earlier runs.
+
+Best step (ms) and ratio to FlashInfer's best:
+
+| shape | 1137 | 1138 | config | ratio | within the bar |
+|---|---|---|---|---|---|
+| decode B=1 64K | 0.359 | 0.337 | b | 1.8× | yes |
+| decode B=8 16K | 0.695 | 0.646 | b | 1.8× | yes |
+| decode B=32 4K | 0.771 | 0.704 | b | 1.96× | yes |
+| decode B=32 16K | 2.585 | 2.444 | bs (b: 2.445) | 1.7× | yes |
+| verify B=1 4K | 0.089 | 0.086 | bs | 6.8× | no |
+| verify B=1 16K | 0.338 | 0.293 | b | 13.6× | no |
+| verify B=8 4K | 0.511 | 0.512 | bs | 14.0× | no |
+| verify B=8 16K | 1.561 | 1.563 | b | 4.3× | yes |
+
+One config, `b`, is within 2× on all four goal 1 shapes.
+
+- **The margin at B=32 4K is thin.** 0.704 ms against a bar of 0.718, 2%. The profile stage ran the
+  same config in another job and got 0.700. Unchanged configs moved up to 3% between runs 1137 and
+  1138 (`p0` at B=8 16K and B=32 4K), so a rerun could land on the bar.
+- **It is not the default yet.** The bench's plain split count gives 0.383, 0.670, 0.772 and 2.738
+  ms: 2.04×, 1.87×, 2.15× and 1.95×. Goal 1 needs `balanced_splits`.
+- **The B=8 4K verify ratio is not a gain.** 15.3× became 14.0× because FlashInfer's own time went
+  from 0.033 to 0.037 ms. Its L2-resident times move between runs (decode B=8 4K went from 0.045 to
+  0.031).
+
+Same-run A/B (ms):
+
+| shape | b, mode 2 (bpn) | b, mode 3 | best of default, h, x2 (mode 3) |
+|---|---|---|---|
+| B=1 64K | 0.352 | 0.337 | 0.350 (h) |
+| B=8 16K | 0.679 | 0.646 | 0.658 (x2) |
+| B=32 4K | 0.738 | 0.704 | 0.733 (x2) |
+| B=32 16K | 2.528 | 2.445 | 2.545 (x2) |
+
+- **Both parts were needed at B=32 4K.** The start hints save 3–5% and the balanced splits 2–4%.
+  With either one alone B=32 4K is 2.04–2.06×.
+- **Distance 2 stays.** Distance 1 is 1–4% slower and distance 3 1–10% slower on the four shapes.
+- **`start` 1.0 beats 0.2** on three of the four goal shapes and ties on B=32 16K (same count).
+- **Off is right for verify.** `p3` is 1–3% slower than the default there on the four n ≥ 4K
+  shapes, at the default splits.
+- **Small decode shapes pay for it.** Mode 3 is 3–5% slower than off on B=1 up to 16K and on B=8
+  1K; it is 3–6% faster on B=8 4K and B=32 1K.
+
+**The fixed cost.** The profile's clock was lower in run 1138 (2.27–2.29 GHz, 2.32–2.33 before), so
+this fit is in cycles as well. It uses the B=32 `x2` profiles at 10.7 and 42.7 tiles:
+
+| run | kcycles per tile | kcycles at zero tiles | µs at zero tiles |
+|---|---|---|---|
+| 1137 | 16.9 | 40 | 17.2 |
+| 1138 | 17.4 | 24 | 10.6 |
+
+About 6.5 µs of the 9.6 µs that D38 added is gone; the fixed part is still above run 1136's 8.1. The
+per-tile figure rose 3% in the fit, but it is a fit to the timers build, which perturbs the kernel:
+in the plain build tier 1 at B=32 16K fell from 2.494 to 2.448 ms. `rest` per tile at 10.7 tiles
+fell from 11411 to 10051 cycles and at 42.7 tiles did not move (9010, 9050), as it should if
+the saving is at the program start.
+
+**The laned combine.** Tier 2's combine took 12 µs at B=32 4K and 23 µs at 16K, and now takes 6 and
+10. That is 6 of the 51 µs the two tier-2 launches cost at B=32 4K (the split program is the rest).
+
+**Goal 2.** Three of the four verify shapes are still over 5×. They need 1.3× (B=1 4K), 2.7× (B=1
+16K) and 2.8× (B=8 4K) less time. At the default splits B=1 16K spends 0.250 ms in tier 1 and 0.084
+in the combine and the two tier-2 launches, against a budget of 0.110 ms, so both have to shrink:
+load waits are 53–55% of a 16-row tile. No change measured so far is close to that.
+
 ## Open questions
 
 - **Q1. Real activations.** How wide must the score, Z and N windows be on real model
