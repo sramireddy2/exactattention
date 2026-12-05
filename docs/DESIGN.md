@@ -2416,6 +2416,47 @@ count before D40, and `h` and `x2` are still half and twice it. Dropped: `b`, `b
 `hpn`, `x2pd1` and `x2pd3`, all settled by run 1138; added: `pn` and `old`. The profile runs the
 eight goal shapes at the default, and B=32 4K at `x2`.
 
+### Run 1139 (jobs 16394623, 16403444, 16587126): goal 1 holds at the default
+
+Code ace0507 on the RTX PRO 6000 (node atl1-1-03-020-2-0, free embers tier). Fixture ALL MATCH
+and the 40 selected GPU tests pass, `test_default_splits_give_the_same_bits` among them. The test
+stage, the fixture and `verify_t8` each hit one time cap and passed on the second attempt. The only
+uncertified rows are 13 in the deferred `ds` A/B, as in earlier runs.
+
+The plain 128/8 row is now the default. Goal 1 (ms; FlashInfer is the same run's best):
+
+| shape | 1138 `b` | 1139 default | 1139 `old` | FlashInfer | ratio at the default |
+|---|---|---|---|---|---|
+| decode B=1 64K | 0.337 | 0.338 | 0.380 | 0.187 | 1.81× |
+| decode B=8 16K | 0.646 | 0.645 | 0.657 | 0.359 | 1.80× |
+| decode B=32 4K | 0.704 | 0.702 | 0.772 | 0.359 | 1.96× |
+| decode B=32 16K | 2.445 | 2.447 | 2.738 | 1.406 | 1.74× |
+
+- **The default reproduces run 1138's `b`** to 0.3%, and `old` reproduces run 1138's plain rows
+  (0.383, 0.670, 0.772, 2.738). B=32 4K is 0.702 against a bar of 0.718 again, 2%.
+- **Repeats of one config agree.** At the default, `p3` (decode) and `p0` (verify) run the same
+  kernel as the plain row. In decode they agree to 0–2%; in verify to 0–2% except B=8 16K, 1.625
+  against 1.564 (4%).
+- **The default is no slower than `old` anywhere but verify B=8 16K** (1.625 against 1.595, inside
+  that 4%). It is much faster where `old` left SMs idle: decode B=1 1K 0.042 → 0.025, verify B=1 1K
+  0.086 → 0.048, verify B=1 16K 0.331 → 0.292, decode B=32 16K 2.738 → 2.447.
+
+Goal 2 (ms):
+
+| shape | default | `s1` | FlashInfer | best ratio | needs |
+|---|---|---|---|---|---|
+| verify B=1 4K | 0.085 | 0.076 | 0.013 | 6.1× (`s1`) | 1.2× |
+| verify B=1 16K | 0.292 | 0.282 | 0.021 | 13.6× (`s1`) | 2.7× |
+| verify B=8 4K | 0.501 | 0.506 | 0.034 | 14.6× | 2.9× |
+| verify B=8 16K | 1.625 | 1.683 | 0.363 | 4.3× (`p0`) | met |
+
+- **Pipelining depth 1 helps short verify programs.** `s1` is 11–17% faster than the default at
+  verify B=1 1K and 4K and B=8 1K, 3% at B=1 16K, and 1–4% slower at B=8 4K and 16K. Run 1138
+  showed the same at the old count. It does not close B=1 4K by itself (6.1×, needs 5×).
+- **Verify B=1 16K** spends 0.216 ms in tier 1 (0.250 at the old count) and 0.072 in the combine
+  and the two tier-2 launches, against a budget of about 0.105. Load waits are still 50–55% of a
+  16-row tile in the verify profiles; the combine and tier 2 alone use two thirds of the budget.
+
 ## Open questions
 
 - **Q1. Real activations.** How wide must the score, Z and N windows be on real model

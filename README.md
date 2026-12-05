@@ -101,23 +101,23 @@ time divided by FlashInfer's.
    goal covers every verify shape with n ≥ 4K, L2-resident ones included. Verify is the step
    speculative decoding adds, and its gap is largest on the small shapes.
 
-Status as of run 1138 (DESIGN D39), the current code. Ratios are the bench's, from unrounded
-times:
+Status as of run 1139 (DESIGN D40), the current code at its default settings. Ratios are from the
+rounded times shown:
 
 | goal | shape | FlashInfer (ms) | exact (ms) | ratio | met |
 |---|---|---|---|---|---|
-| 1 | decode B=1, 64K | 0.188 | 0.337 | 1.8× | yes |
-| 1 | decode B=8, 16K | 0.359 | 0.646 | 1.8× | yes |
-| 1 | decode B=32, 4K | 0.359 | 0.704 | 1.96× | yes |
-| 1 | decode B=32, 16K | 1.406 | 2.444 | 1.7× | yes |
-| 2 | verify B=1, 4K | 0.013 | 0.086 | 6.8× | no |
-| 2 | verify B=1, 16K | 0.022 | 0.293 | 13.6× | no |
-| 2 | verify B=8, 4K | 0.037 | 0.512 | 14.0× | no |
-| 2 | verify B=8, 16K | 0.363 | 1.563 | 4.3× | yes |
+| 1 | decode B=1, 64K | 0.187 | 0.338 | 1.81× | yes |
+| 1 | decode B=8, 16K | 0.359 | 0.645 | 1.80× | yes |
+| 1 | decode B=32, 4K | 0.359 | 0.702 | 1.96× | yes |
+| 1 | decode B=32, 16K | 1.406 | 2.447 | 1.74× | yes |
+| 2 | verify B=1, 4K | 0.013 | 0.085 | 6.5× | no |
+| 2 | verify B=1, 16K | 0.021 | 0.292 | 13.9× | no |
+| 2 | verify B=8, 4K | 0.034 | 0.501 | 14.7× | no |
+| 2 | verify B=8, 16K | 0.363 | 1.625 | 4.5× | yes |
 
-Goal 1 is met on all four shapes by one config: 128-channel, 8-warp tiles with the KV split count
-`launch` now picks by default (DESIGN D40; run 1138 measured it as a bench option). The margin at
-B=32 4K is 2%, about the run-to-run spread. Goal 2 is met on one of four shapes.
+Goal 1 is met on all four shapes at the default (128-channel, 8-warp tiles; `launch` picks the KV
+split count). The margin at B=32 4K is 2%, about the run-to-run spread. Goal 2 is met on one of
+four shapes; pipelining depth 1 brings verify B=1 4K to 6.1×.
 
 ## Roadmap
 
