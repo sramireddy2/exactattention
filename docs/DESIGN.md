@@ -2457,6 +2457,107 @@ Goal 2 (ms):
   and the two tier-2 launches, against a budget of about 0.105. Load waits are still 50–55% of a
   16-row tile in the verify profiles; the combine and tier 2 alone use two thirds of the budget.
 
+## D41. Goal 2: the verify budget, and a leaner 16-row loop
+
+Goal 2 is verify (T = 8) within 5× of FlashInfer on every shape with n ≥ 4K. Run 1139 met it on
+one shape of four. The budget per shape, from run 1139's bench and profiles (ms):
+
+| shape | FlashInfer | 5× bar | best now | tier 1 | combines + tier 2 | tier 1 must reach |
+|---|---|---|---|---|---|---|
+| verify B=1 4K | 0.013 | 0.065 | 0.076 (`s1`) | 0.072 | 0.009 | about 0.055 |
+| verify B=1 16K | 0.021 | 0.105 | 0.282 (`s1`) | 0.216 | 0.072 | about 0.08, with tier 2 and the combines cut to about 0.025 |
+| verify B=8 4K | 0.034 | 0.170 | 0.501 | 0.440 | 0.064 | about 0.14 |
+| verify B=8 16K | 0.363 | 1.815 | 1.564 | 1.483 | 0.147 | met |
+
+Tier 1 has to get about 3× faster on B=1 16K and B=8 4K, and tier 2 plus the two combines about
+3× faster on B=1 16K. This is a design for several runs, not one change.
+
+**Where a verify tile's time goes.** A 16-row tile of 64 keys and 128 channels runs on one
+255-register program per SM: 8 warps, 2 per scheduler (D31).
+- Run 1131's Nsight Compute profile issued nothing on 74% of cycles, with the stalls spread over
+  fixed-latency waits (17%), long scoreboard (17%), math throttle (9%), short scoreboard (8%) and
+  barriers (6%). The hottest SASS line held 2.5%.
+- Offline, the key loop is about 4,200 SASS instructions per warp per tile (5,262 counted, 1,059 of
+  them in the column recompute, which runs on about 1% of tiles). The phase clocks put a tile at
+  about 46K cycles, so each scheduler issues about once every 5 cycles.
+- Neither memory nor the tensor cores bound it. The tile reads about 64 KB at 40% of DRAM
+  bandwidth, and its 152 IMMAs per warp are about 4K cycles of the SM's int8 rate.
+- The tile is a chain of short phases, each closed by a reduction across the 8 warps (shared memory
+  and a barrier): about a dozen per tile. With one program per SM, every warp waits at each.
+
+Raising the issue rate needs both fewer of those serial steps per tile and more independent warps
+per SM, which means fewer registers per thread. Run 1139's `r128` (two programs per SM at 128
+registers) was 1.5× slower: it spills 2.4 KB per thread. The plan, in order:
+
+1. **This section:** cut the cross-warp reductions and one score rounding per tile, bit for bit
+   (below).
+2. **Fixed-anchor P·V:** anchor each row's weights once per KV split instead of once per tile, so
+   the P·V digit sums stay in the int32 MMA accumulators across tiles. The per-tile int64 re-anchor
+   and merge of the 16 × 128 partial, the largest live state and most of the int64 chains, would
+   leave the loop. The anchor needs the split's row maximum first: a cheap scores-only pass, or a
+   rare rescale when a later tile exceeds it. It changes the partials (not certified outputs), so it
+   needs its own bound and fallback-rate checks.
+3. **Tier 2 and the combines at B=1 16K:** 0.054 ms for 2 work items over 64 sub-splits of 256 keys
+   is about 13 µs per 64-key tile at one row: latency per program, not work.
+4. **Occupancy:** with the running partial out of the loop, try two programs per SM again.
+
+### The lean 16-row loop
+
+`launch(lean=None)` turns it on for 16-row tier-1 blocks with tensor-core scores and P·V and
+integer exp2 (`LEAN` in the kernel). Decode blocks keep the old loop and compile to the same code,
+so goal 1 is untouched. The changes:
+
+- **One rounding per tensor-core score.** `_tc_logits` rounded both ends of each score's enclosure,
+  two `_rn32_product` calls per (row, key), and marked the score uncertified when they differed. A
+  nonzero bound only comes from a key or a q row that lost bits when sliced, and those bounds are
+  far wider than an fp32 logit (D18, D29): in run 1139's profiles 100% of such keys' visible rows
+  were uncertified. So the lean loop rounds the exact sum once and marks every score with a nonzero
+  bound uncertified. The column or tile recompute gives those scores their windowed values, as
+  before, and a certified score is RN32 of the exact sum either way.
+- **Paired row reductions.** Z's anchor and P·V's anchor (both row maxima) are one tuple reduction,
+  and Z's sum, its error count and the lost-weight count are another (`_lean_weights`). `_tc_pv`
+  takes them precomputed (`PRE`).
+- **Flags once per program.** The bad-key, bad-weight and bad-V flags are OR-ed into a (row, key)
+  int32 across tiles and reduced after the loop, which removes three reductions per tile. The
+  overflow check of the running partials moves after the loop too, removing a fourth. The partials
+  cannot wrap before it: a tile adds less than 2^FN to |PN| in the partial's units and
+  FN = 61 − log2(maxlen) leaves room for every key, and each key adds less than 2^(FZ+1) to PZ.
+- The P·V operands for the lost-weight and visibility slots come from integers, not bool masks:
+  Triton moves a mask's source to the MMA operand layout through shared memory, which fails for
+  1-bit elements ("bit width must be a multiple of 8").
+
+Per tile, that is 4 cross-warp reductions instead of 11 (the recompute count, the risky-weight
+check and the two tuple reductions), one score rounding instead of two, and one (row, key) int32 of
+new loop state.
+
+A fifth change did not compile: computing the weights before the score recompute, so that one
+reduction could decide both rare branches. Triton then recomputes the score-to-weight chain in the
+P·V operand layout and moves the recompute branch's bool results through shared memory, which
+fails as above. The lean loop keeps the old order.
+
+Offline sm_120 counts of the key loop per warp per tile (the column recompute, about 1,100 of each
+count, runs on about 1% of tiles):
+
+| config | before (`l0`) | lean | spill (B) before → lean |
+|---|---|---|---|
+| 128/8, depth 2 (default) | 5,262 | 5,042 | 836 → 1,104 |
+| 128/8, depth 1 (`s1`) | 6,267 | 5,612 | 440 → 352 |
+
+The instruction counts fall 7% and 10%. The point is the barriers, which these counts do not
+show; run 1140 measures both loops at both depths. Decode configs compile to the same SASS as at
+c8132bb (`tcpv m2 128/8`: 2,509 per warp per tile, 76 B spill).
+
+**Bench and profile.** `l0` runs 16-row blocks with the old loop and `s1l0` adds depth 1, so the
+D41 A/B is plain against `l0` and `s1` against `s1l0`. Dropped as settled: `h`, `d` and `ds` (the
+13 uncertified rows of earlier runs were all `ds`). The profile stage runs the four verify goal
+shapes at the default, B=1 16K and B=8 4K at `s1`, and B=1 16K at `l0`; decode is unchanged since
+run 1139's profile.
+
+`test_lean_verify_loop_changes_no_bits` runs both loops on keys that lose bits (the column
+recompute), q rows that lose bits, 2 q digits (the whole-tile recompute), a seed with a risky
+weight (float64 exp2) and a NaN key with an inf value. Outputs, flags and every tier-1 partial
+(PR, PZ, PZE, PNR, PN, PNE, split flags) are equal.
+
 ## Open questions
 
 - **Q1. Real activations.** How wide must the score, Z and N windows be on real model

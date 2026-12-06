@@ -475,6 +475,66 @@ def test_column_score_recompute_changes_no_bits(case, block_m):
         assert np.array_equal(got[i], attention_row(Q[i], K[:L], V[:L], alpha)), i
 
 
+@pytest.mark.parametrize("case", ["lossy", "qlost", "many", "risky", "bad"])
+def test_lean_verify_loop_changes_no_bits(case):
+    """DESIGN D41: the lean 16-row loop (one rounding per score, paired row reductions, flags and
+    overflow checks reduced once per program) must give the same outputs,
+    flags and tier-1 partials as the loop before it. "lossy": keys that lose bits when sliced (the
+    column recompute). "qlost": rows of q that lose bits at 3 digits (their scores have a nonzero
+    bound). "many": 2 q digits, so tiles take the whole-tile recompute. "risky": seed 1 has one
+    weight integer exp2 cannot certify (row 1, key 210), so a tile takes the float64 fallback.
+    "bad": a NaN key and an inf value, flagged from the loop's per-key flags."""
+    import os
+
+    from exactattn.formats import float_to_bf16_bits
+    from exactattn.triton_kernels import _LAST_DEBUG
+
+    sq = 4
+    if case in ("lossy", "qlost", "many"):
+        z = np.load(os.path.join(os.path.dirname(__file__), "..", "fixtures", "qwen3_0.6b_heads.npz"))
+        q, k, v, alpha = z["q_27_11"], z["k_27_11"], z["v_27_11"][:, :32], np.float32(z["alpha_27_11"])
+        rows = np.arange(300, 316)
+        Q, kv_len = q[rows].copy(), rows + 1
+        K, V = k[: int(kv_len.max())].copy(), v[: int(kv_len.max())]
+        if case == "lossy":
+            K[[40, 64, 70, 200], 5] = float_to_bf16_bits(np.full(4, 2.0 ** -40))
+        elif case == "qlost":
+            sq = 3
+            Q[::2, 0] += np.uint16(12 << 7)
+        else:
+            sq = 2
+    else:
+        d, n = 64, 512
+        rng = np.random.default_rng(1)
+        Q, K = bf16(rng, (16, d), "normal", 2.0), bf16(rng, (n, d), "normal", 2.0)
+        V = bf16(rng, (n, 32), "normal")
+        alpha = default_alpha(d)
+        kv_len = np.full(16, n) if case == "risky" else np.arange(16) * 30 + 40
+        if case == "bad":
+            K[100, 7] = 0x7FC0                                  # NaN in key 100
+            V[300, 3] = 0x7F80                                  # +inf in value 300
+    kw = dict(splits=2, block_m=16, block_n=64, block_dv=32, device=DEVICE, fallback=False, use_tc=True,
+              use_tc_pv=True, sq=sq)
+    names = ("PR", "PZ", "PZE", "PNR", "PN", "PNE", "split_flags")
+    res = {}
+    for lean in (False, True):
+        out, flags = attention_triton(Q, K, V, alpha, kv_len, lean=lean, **kw)
+        assert _LAST_DEBUG["lean"] == lean
+        res[lean] = (out, flags, [_LAST_DEBUG[x].cpu().numpy().copy() for x in names])
+    assert np.array_equal(res[True][1], res[False][1])
+    ok = res[True][1] == 0
+    assert np.array_equal(res[True][0][ok], res[False][0][ok])
+    for x, a, b in zip(names, res[False][2], res[True][2]):
+        assert np.array_equal(a, b), x
+    if case == "bad":
+        assert ok.sum() == (kv_len <= 100).sum(), res[True][1]
+    else:
+        assert ok.all(), res[True][1]
+    for i in np.flatnonzero(ok)[:4]:
+        L = int(kv_len[i])
+        assert np.array_equal(res[True][0][i], attention_row(Q[i], K[:L], V[:L], alpha)), i
+
+
 @pytest.mark.parametrize("block_m", [16, 4, 2])
 def test_pv_fully_lost_v_channel_is_not_dropped(block_m):
     """A V element far below its row's largest one loses every bit in block fixed point: all its

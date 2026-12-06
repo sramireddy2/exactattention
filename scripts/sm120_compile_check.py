@@ -48,6 +48,9 @@ CONFIGS = {
     "tcpv m2 128/8 pd3": {**DECODE, "BLOCK_DV": 128, "num_warps": 8, "PD": 3},
     "tcpv m16 128/8 p3": {"BLOCK_DV": 128, "num_warps": 8, "PREF": 3},
     "tcpv m16 128/8 q3": {"BLOCK_DV": 128, "num_warps": 8, "SQ": 3},
+    # The verify loop before DESIGN D41, and depth 1 (bench "s1").
+    "tcpv m16 128/8 l0": {"BLOCK_DV": 128, "num_warps": 8, "LEAN": False},
+    "tcpv m16 128/8 s1": {"BLOCK_DV": 128, "num_warps": 8, "num_stages": 1},
     # Uncertified score tiles recomputed whole, not by key column (DESIGN D30).
     "tcpv m16 128/8 whole": {"BLOCK_DV": 128, "num_warps": 8, "COLMAX": 0},
     # The diagnostic phase-clock build (DESIGN D26), as profile_step runs it.
@@ -91,6 +94,9 @@ def kernel_config(over):
     # L2 prefetch of the tiles ahead (DESIGN D38), as launch picks it on NVIDIA.
     cfg.setdefault("PREF", 3 if (cfg["USE_TC"] and cfg["USE_TC_PV"] and not cfg["RERUN"] and cfg["BLOCK_M"] < 16) else 0)
     cfg.setdefault("PD", 2)
+    # The lean verify loop (DESIGN D41), as launch picks it.
+    cfg.setdefault("LEAN", bool(cfg["BLOCK_M"] >= 16 and cfg["PACK"] == 1 and cfg["USE_TC"] and cfg["USE_TC_PV"]
+                                and cfg["EXP2_INT"] and not cfg["RERUN"]))
     cfg["FL_DIV"] = 1
     return cfg, nw, ns
 

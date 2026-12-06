@@ -64,6 +64,7 @@ PAGE = 16
 # "d" defers the windowed score recompute to tier 2 (which reruns the whole row), "ds" defers it
 # with tier 2 rerunning only the deferred splits, and "dsx2" is "ds" at twice the splits (D28);
 # "w" recomputes every uncertified tile whole instead of by key column (D30).
+# An "l0" suffix runs 16-row blocks with the key loop before DESIGN D41 (launch(lean=False)).
 # A "p0" suffix turns tier 1's L2 prefetch off, "pm" keeps only its per-key words, "pn" leaves out
 # the program-start hints, "p3" forces them all (D38, D39), and "pd1"/"pd3" use distance 1 or 3.
 # The last configs are A/Bs, and cross-checks that none of these choices can change bits.
@@ -75,8 +76,8 @@ CONFIGS = {"int64": [(32, 4, None, "int", 16, 4, None), (32, 4, None, "f64", 16,
                     (64, 8, None, "int", 64, 4, 128), (128, 8, None, "int", 64, 4, 128),
                     (128, 8, None, "int", 64, 3, None), (128, 8, None, "int", 32, 4, None),
                     (32, 4, 16, "int", 32, 4, None), (128, 8, None, "int", 64, 4, "s1"),
-                    (128, 8, None, "int", 64, 4, "h"), (128, 8, None, "int", 64, 4, "x2"),
-                    (128, 8, None, "int", 64, 4, "d"), (128, 8, None, "int", 64, 4, "ds"),
+                    (128, 8, None, "int", 64, 4, "x2"), (128, 8, None, "int", 64, 4, "l0"),
+                    (128, 8, None, "int", 64, 4, "s1l0"),
                     (128, 8, None, "int", 64, 4, "w"), (128, 8, None, "int", 64, 4, "p0"),
                     (128, 8, None, "int", 64, 4, "p3"), (128, 8, None, "int", 64, 4, "pn"),
                     (128, 8, None, "int", 64, 4, "old")]}
@@ -211,6 +212,9 @@ class Case:
               block_n: int = 16, sq: int = 4, regs=None, timers: bool = False):
         B, n, T = self.B, self.n, self.T
         pf, pd = None, 2                                                    # DESIGN D38, D39 A/Bs
+        lean = None                                                         # DESIGN D41 A/B
+        if isinstance(regs, str) and regs.endswith("l0"):
+            lean, regs = False, regs[:-2] or None
         mt = re.search(r"(p0|pm|pn|p3|pd1|pd3)$", regs) if isinstance(regs, str) else None
         if mt:
             tok = mt.group(1)
@@ -247,7 +251,7 @@ class Case:
             splits = min(max(1, n // 128), 2 * old)
         kw = dict(splits=splits, block_m=block_m, block_n=block_n, block_dv=block_dv,
                   num_warps=num_warps, exp2=exp2, timers=timers, defer_scores=defer, col_fallback=colf,
-                  prefetch=pf, prefetch_dist=pd)
+                  prefetch=pf, prefetch_dist=pd, lean=lean)
         if regs == "s1":
             kw.update(num_stages=1)
         elif isinstance(regs, int):
@@ -369,7 +373,7 @@ def main():
     lines.insert(4, "Exact cells: `ms mode [block_dv/num_warps/mBLOCK_M/exp2/nBLOCK_N/qSQ rREGS spillBYTES]` for the fastest tile config.")
     lines.insert(5, "")
     if all_cfg:
-        lines += ["", "All exact configs (the A/Bs: m16 = padded rows, f64 = float64 exp2, n32 = 32-key tiles, q3 = 3 q digits, r128 = 128-register cap, s1 = pipelining depth 1, old = the KV split count before DESIGN D40, h = half and x2 = twice that, d = windowed score recompute deferred to tier 2 (whole rows rerun), ds = deferred with only the deferred splits rerun, dsx2 = ds at twice the splits, w = uncertified tiles recomputed whole instead of by key column):", ""]
+        lines += ["", "All exact configs (the A/Bs: m16 = padded rows, f64 = float64 exp2, n32 = 32-key tiles, q3 = 3 q digits, r128 = 128-register cap, s1 = pipelining depth 1, old = the KV split count before DESIGN D40, x2 = twice that, l0 = the 16-row key loop before DESIGN D41, w = uncertified tiles recomputed whole instead of by key column, p0/p3/pn = L2 prefetch off/all/no program-start hints):", ""]
         lines += [f"- {c}" for c in all_cfg]
     if errors:
         lines += ["", "Backend errors (first per backend and error type):", ""]
