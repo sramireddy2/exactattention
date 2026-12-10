@@ -2558,6 +2558,46 @@ recompute), q rows that lose bits, 2 q digits (the whole-tile recompute), a seed
 weight (float64 exp2) and a NaN key with an inf value. Outputs, flags and every tier-1 partial
 (PR, PZ, PZE, PNR, PN, PNE, split flags) are equal.
 
+### Run 1140
+
+Run 1140 (67d19ce; jobs 16725957 and its chain, finished 2026-12-07 on embers) passed every stage.
+The fixture was ALL MATCH and every bench row was certified. The test, fixture and verify stages
+each needed a second attempt after a stage timeout, with no failures.
+
+The lean loop against the old one, in the same run (ms per step, 128/8 tiles):
+
+| shape | default `l0` → lean | depth 1 `s1l0` → `s1` |
+|---|---|---|
+| verify B=1 1K | 0.047 → 0.045 | 0.039 → 0.039 |
+| verify B=1 4K | 0.084 → 0.081 | 0.075 → 0.074 |
+| verify B=1 16K | 0.293 → 0.284 | 0.280 → 0.280 |
+| verify B=8 1K | 0.142 → 0.136 | 0.122 → 0.121 |
+| verify B=8 4K | 0.507 → 0.484 | 0.504 → 0.503 |
+| verify B=8 16K | 1.616 → 1.554 | 1.702 → 1.699 |
+
+At the default depth the lean loop is 3–5% faster. At depth 1 it changes nothing, even though it
+cut that loop's instruction count 10%. The profile agrees: verify B=1 16K tier 1 is 0.216 ms with
+`l0` and 0.205 lean (0.204 at `s1`). Removing 7 of 11 cross-warp reductions per tile saved about
+1 µs of a 20 µs tile, so the barriers were not the main cost.
+
+Where a lean verify tile's 20 µs goes (verify B=1 16K, the timers build): scores 1.25 µs, weights
+1.78, the tile partial (Z and P·V) 5.27, merge 1.86, and the rest of the loop (load waits) 9.29,
+47% of the program. B=8 4K is the same per tile (19.6 µs, 47% waiting). A decode tile is about
+10 µs. Tier 2 and the two combines at B=1 16K are still 0.070 ms (0.053 for 2 items).
+
+Goal 2 now, at the best config: B=1 4K 0.074 ms (5.7× of 0.013), B=1 16K 0.280 (13.3×),
+B=8 4K 0.484 (14.7×), B=8 16K 1.541 (4.3×, met). Goal 1 holds at the default: 0.332 (1.78×),
+0.641 (1.79×), 0.696 (1.94×), 2.449 (1.74×).
+
+**A byte floor at verify B=8 4K.** The exact cache reads about 925 B per key and head: 512 for
+K's four int8 planes, 384 for V's three, about 3% of the 128-byte lost-V rows (D33) and the
+per-key words. At B=8 4K that is 8 × 4096 × 8 × 925 B = 242 MB, more than the 128 MB L2. FlashInfer
+reads the 134 MB bf16 cache at 4.0 TB/s, mostly from L2. At the 1.44–1.53 TB/s DRAM rate FlashInfer
+reaches on DRAM-bound shapes, our 242 MB alone takes 0.16 ms, against a bar of 0.165 ms. Goal 2
+at this shape therefore needs fewer bytes per key, not just a faster loop. The same bound limits
+B=1 16K far less: its 121 MB fits in L2, and its 0.105 ms bar is a latency problem (about 10 tiles
+of 20 µs per program, plus 0.070 ms of tier 2 and combines).
+
 ## Open questions
 
 - **Q1. Real activations.** How wide must the score, Z and N windows be on real model

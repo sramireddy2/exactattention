@@ -1,0 +1,5 @@
+/storage/home/hcoda1/5/sramireddy7/scratch/exactattn-venv/lib/python3.12/site-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+  warn_once(FP_FUSION_DEFAULT_WARNING)
+host atl1-1-03-020-2-0.pace.gatech.edu | x86_64 | backend tritontcpv:cuda
+head 27_11: MATCH sha256 b33471f2a1e38956…  (3.2s, 0 fallback rows) | standard SDPA on cuda: df79e129e90f49b1…
+ALL MATCH

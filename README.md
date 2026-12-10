@@ -101,23 +101,25 @@ time divided by FlashInfer's.
    goal covers every verify shape with n ≥ 4K, L2-resident ones included. Verify is the step
    speculative decoding adds, and its gap is largest on the small shapes.
 
-Status as of run 1139 (DESIGN D40), the current code at its default settings. Ratios are from the
+Status as of run 1140 (DESIGN D41), the current code at its default settings. Ratios are from the
 rounded times shown:
 
 | goal | shape | FlashInfer (ms) | exact (ms) | ratio | met |
 |---|---|---|---|---|---|
-| 1 | decode B=1, 64K | 0.187 | 0.338 | 1.81× | yes |
-| 1 | decode B=8, 16K | 0.359 | 0.645 | 1.80× | yes |
-| 1 | decode B=32, 4K | 0.359 | 0.702 | 1.96× | yes |
-| 1 | decode B=32, 16K | 1.406 | 2.447 | 1.74× | yes |
-| 2 | verify B=1, 4K | 0.013 | 0.085 | 6.5× | no |
-| 2 | verify B=1, 16K | 0.021 | 0.292 | 13.9× | no |
-| 2 | verify B=8, 4K | 0.034 | 0.501 | 14.7× | no |
-| 2 | verify B=8, 16K | 0.363 | 1.625 | 4.5× | yes |
+| 1 | decode B=1, 64K | 0.187 | 0.332 | 1.78× | yes |
+| 1 | decode B=8, 16K | 0.359 | 0.641 | 1.79× | yes |
+| 1 | decode B=32, 4K | 0.359 | 0.696 | 1.94× | yes |
+| 1 | decode B=32, 16K | 1.406 | 2.449 | 1.74× | yes |
+| 2 | verify B=1, 4K | 0.013 | 0.081 | 6.2× | no |
+| 2 | verify B=1, 16K | 0.021 | 0.284 | 13.5× | no |
+| 2 | verify B=8, 4K | 0.033 | 0.484 | 14.7× | no |
+| 2 | verify B=8, 16K | 0.362 | 1.554 | 4.3× | yes |
 
 Goal 1 is met on all four shapes at the default (128-channel, 8-warp tiles; `launch` picks the KV
-split count). The margin at B=32 4K is 2%, about the run-to-run spread. Goal 2 is met on one of
-four shapes; pipelining depth 1 brings verify B=1 4K to 6.1×.
+split count). The margin at B=32 4K is 3%, about the run-to-run spread. Goal 2 is met on one of
+four shapes; pipelining depth 1 brings verify B=1 4K to 5.7×. At verify B=8 4K the exact cache
+(about 925 bytes per key and head, 242 MB) no longer fits in L2, so reading it from DRAM alone
+takes about as long as the 5× bar allows (DESIGN D41).
 
 ## Roadmap
 
