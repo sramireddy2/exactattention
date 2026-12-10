@@ -1971,7 +1971,8 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
         split(True, block_n_t2, False, [dz[torch.int8], dz[torch.int64], dz[torch.int8], dz[torch.int8]], 1, 1, 0,
               block_m_t2, cbdv, 8, progs, {"num_stages": 2})
         combine(NEED, True, False)
-    _LAST_DEBUG.update(timers=TMB, nsplit=nsplit, defer_flags=DFL if defer else None, prefetch=pref, lean=lean_)
+    _LAST_DEBUG.update(timers=TMB, nsplit=nsplit, defer_flags=DFL if defer else None, prefetch=pref, lean=lean_,
+                       pskip=pskip(block_m, False))
     t1 = slice(0, t2base)
     _LAST_DEBUG.update(block_m=block_m, block_m_t2=block_m_t2, pack=pack, split_flags=FL, combine_flags=OF,
                        tier2_need=NEED, tier2_cnt=CNT, tier2_wl=WL, PR=PR_[t1].view(nsplit, R),

@@ -51,6 +51,14 @@ CONFIGS = {
     # The verify loop before DESIGN D41, and depth 1 (bench "s1").
     "tcpv m16 128/8 l0": {"BLOCK_DV": 128, "num_warps": 8, "LEAN": False},
     "tcpv m16 128/8 s1": {"BLOCK_DV": 128, "num_warps": 8, "num_stages": 1},
+    # 16 warps per program (four per scheduler), and zero planes skipped in 16-row blocks (D42).
+    "tcpv m16 128/16": {"BLOCK_DV": 128, "num_warps": 16},
+    "tcpv m16 128/16 s1": {"BLOCK_DV": 128, "num_warps": 16, "num_stages": 1},
+    "tcpv m16 128/16 s1 timers": {"BLOCK_DV": 128, "num_warps": 16, "num_stages": 1, "TIMERS": True},
+    # Decode at 16 warps fits only at depth 1: depth 2 needs 104 KB of shared memory.
+    "tcpv m2 128/16 s1": {**DECODE, "BLOCK_DV": 128, "num_warps": 16, "num_stages": 1},
+    "tcpv m16 128/8 ps": {"BLOCK_DV": 128, "num_warps": 8, "PSKIP": 1},
+    "tcpv m16 128/16 s1 ps": {"BLOCK_DV": 128, "num_warps": 16, "num_stages": 1, "PSKIP": 1},
     # Uncertified score tiles recomputed whole, not by key column (DESIGN D30).
     "tcpv m16 128/8 whole": {"BLOCK_DV": 128, "num_warps": 8, "COLMAX": 0},
     # The diagnostic phase-clock build (DESIGN D26), as profile_step runs it.

@@ -2598,6 +2598,50 @@ at this shape therefore needs fewer bytes per key, not just a faster loop. The s
 B=1 16K far less: its 121 MB fits in L2, and its 0.105 ms bar is a latency problem (about 10 tiles
 of 20 µs per program, plus 0.070 ms of tier 2 and combines).
 
+## D42. More warps per scheduler, and fewer bytes at 16 rows
+
+The user kept goal 2's 5× bar after run 1140. Two of D41's numbers point at the next levers.
+
+**Warps per scheduler.** Verify and decode tiles issue at the same rate. Each of an SM's four
+schedulers has 2 warps (one 8-warp, 255-register program per SM), and issues about once every
+4–5 cycles: a verify tile is about 46K cycles for 2 × 5,042 instructions per scheduler, and a
+decode tile about 23K cycles for 2 × 2,509. That is what dependent int64 chains and load
+latency give with only two warps to switch between. Cutting instructions moved time about half as
+much (D24, D41). Two programs per SM need 128 registers per thread at 8 warps. Run 1139's `r128`
+spilled 2.4 KB and was 1.5× slower; offline the lean loop at `r128 s1` still spills 2,100 B.
+
+One 16-warp program per SM spreads the same tile over twice the threads. Each thread then holds
+half the scores, weights and partial, and Triton's 128-register limit at 16 warps costs much less
+spill. Offline sm_120 key loop, per 32 keys at depth 1:
+
+| config | registers | spill (B) | warp-instructions | per scheduler | spill ops |
+|---|---|---|---|---|---|
+| 128/8 `s1` | 255 | 352 | 22,448 | 5,612 | 216 |
+| 128/16 `s1` | 128 | 708 | 33,680 | 8,420 | 616 |
+| 64/4 `s1` (two programs per SM, 20 KB shared) | 255 | 1,016 | 2 × 17,168 | 8,584 | 476 |
+| 128/8 `r128 s1` | 128 | 2,100 | (not counted) | | |
+
+16 warps add half the instructions. The score tile has 8 MMA columns for 16 warps, so the score
+and weight phases are partly duplicated. It pays only if four warps per scheduler raise the
+issue rate by more than 1.5×. At depth 2, 128/16 spills 1,564 B with 84 KB of shared memory, so
+`s1` is the main candidate. 64/4 does not add warps per SM and adds the same instructions, so it
+is not benched.
+
+**Bytes at 16 rows.** D35's plane skipping (a key's all-zero K plane 0, or planes 0 and 1, and V
+plane 0 are not loaded) is off for 16-row blocks: they were latency-bound. At verify B=8 4K the
+242 MB cache now sets a DRAM floor at the 5× bar (D41). For about 98% of randn keys K plane 0 is
+zero (D34), which saves 128 of the 925 B per key. `ps` turns it on for 16-row blocks. It compiles
+to the same registers, with 1,104 B spill, as the default (offline).
+
+The bench runs every config at decode too. Decode at 16 warps needs 104 KB of shared memory at
+depth 2, over sm_120's 99 KB, so 128/16 fails to launch there and shows as a bench error. At depth
+1 it spills 3,580 B (offline). Decode is not the target.
+
+**Run 1141** is bench and profile A/Bs only, with no default changed. The bench adds 128/16,
+128/16 `s1`, `ps`, `s1ps` and 128/16 `s1ps`. It drops the settled `r128`, `q3`, 32-key tiles,
+padded 32/4 rows, `s1l0`, `p3`, `pn` and `old`. The profile adds 128/16 `s1` at B=1 4K, B=1 16K and
+B=8 4K, and `ps` at B=8 4K.
+
 ## Open questions
 
 - **Q1. Real activations.** How wide must the score, Z and N windows be on real model
