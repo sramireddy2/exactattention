@@ -2642,6 +2642,65 @@ depth 2, over sm_120's 99 KB, so 128/16 fails to launch there and shows as a ben
 padded 32/4 rows, `s1l0`, `p3`, `pn` and `old`. The profile adds 128/16 `s1` at B=1 4K, B=1 16K and
 B=8 4K, and `ps` at B=8 4K.
 
+### Run 1141
+
+Run 1141 (8ae9ab6, job 16905596, 2026-12-10, one 14-minute job) passed every stage on its first
+attempt. The fixture was ALL MATCH, and every bench row was certified with no changed bits.
+
+Verify, ms per step:
+
+| shape | 128/8 | `s1` | 128/16 `s1` | 128/16 | `ps` | `s1ps` |
+|---|---|---|---|---|---|---|
+| B=1 1K | 0.045 | 0.039 | 0.054 | 0.072 | 0.046 | 0.039 |
+| B=1 4K | 0.080 | 0.074 | 0.105 | 0.146 | 0.081 | 0.073 |
+| B=1 16K | 0.282 | 0.279 | 0.342 | 0.470 | 0.279 | 0.263 |
+| B=8 1K | 0.138 | 0.121 | 0.173 | 0.309 | 0.136 | 0.119 |
+| B=8 4K | 0.475 | 0.503 | 0.602 | 0.889 | 0.483 | 0.492 |
+| B=8 16K | 1.552 | 1.697 | 1.969 | 2.951 | 1.532 | 1.656 |
+
+**16 warps lose everywhere**: 1.2–1.4× slower at depth 1, about 2× at depth 2. Decode at depth 1 is
+25–36× slower (3.6 KB of spill). The profile shows why. At verify B=1 16K, depth 1, a tile takes
+19.2 µs at 8 warps (run 1140: scores 6.35, weights 1.96, partial 8.51, merge 1.15, rest 1.19). At 16
+warps it takes 25.9 µs (8.66, 3.07, 9.43, 2.06, 2.68). Each scheduler issued 1.5× the instructions
+in 1.35× the time, so twice the warps raised its issue rate by only about 10%. Waiting on dependent
+chains was not the limit. Every phase got slower with more warps, including the elementwise
+weights (1.96 → 3.07 µs). That points at something all of an SM's warps share and that costs more
+with more of them: the barriers.
+
+**Plane skipping** saves 6% at B=1 16K depth 1 (0.279 → 0.263) and 1–3% at B=8 16K. It does
+nothing or slightly worse at B=8 4K (0.475 → 0.483; tier 1 0.419 → 0.426 ms in the profile). That
+shape is not yet bound by bytes: tier 1 reads its 242 MB at about 0.58 TB/s.
+
+**Barriers per tile.** Offline, the lean default loop (128/8) has 54 BARs, 178 LDS, 54 STS and 142
+SHFL per warp per tile, outside the rare branches. By source line, the largest barrier groups are:
+
+| BARs | where |
+|---|---|
+| 12 | `_lean_weights`: the row sums of Z, its error count and the lost-weight count (three int64 values) |
+| 9 | `_lean_weights`: the row maxima for Z's and P·V's anchors |
+| 7 | `_tc_pv`: the weight digits converted to the int8 MMA operand layout |
+| 3 + 2 | the risky-weight check that decides the float64 exp2 branch |
+| 3 | the exp2 table lookup |
+| about 12 | `_tc_logits`'s uncertified-score bookkeeping and the column-recompute decision, 2 each |
+
+The two row reductions in `_lean_weights` are 21 of the 54. A 16-row tile is one MMA row block, so
+each row's 64 keys span all 8 warps, and every row reduction goes through shared memory.
+
+How much the barriers cost is not settled. D41 removed 7 reductions and saved about 1 µs per
+tile. If that is about 0.05–0.07 µs per barrier, the 54 come to roughly 3–4 µs of the 20 µs tile at
+8 warps: a real share, but not most of it. Barriers do explain part of why 16 warps hurt: each one
+waits for twice the warps.
+
+**What this means for the plan.** More warps hurt, so D41's stage 4 (occupancy) is dropped.
+Stage 2, the fixed-anchor P·V, is next. With the anchor fixed per KV split instead of per tile:
+- both `_lean_weights` reductions leave the loop;
+- Z, its error count and the lost-weight count accumulate per (row, key) across tiles, like D41's
+  flags, and are reduced once after the loop;
+- the per-tile merge phase (1.8 µs) goes too.
+
+Estimated saving: about 3–4 µs of 20 per tile, about 15–20% of tier 1. That alone does not reach
+goal 2. B=1 4K (6.1×) would come within reach, but B=1 16K and B=8 4K need about 2.7× and 2.9×.
+
 ## Open questions
 
 - **Q1. Real activations.** How wide must the score, Z and N windows be on real model
