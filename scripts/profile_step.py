@@ -32,15 +32,16 @@ import bench_vs_flashinfer as bench  # noqa: E402
 from exactattn.triton_kernels import _LAST_DEBUG  # noqa: E402
 
 # (T, B, n, mode, block_dv, num_warps, block_m, block_n, sq, variant). variant is the bench's
-# A/B suffix (s1 = pipelining depth 1, l0 = the 16-row key loop before DESIGN D41, x2 = twice the
-# KV splits of before D40, ps = zero digit planes skipped) or None, the default. The first four are
-# the verify speed-goal shapes (goal 2, README) at the default; the rest are the A/Bs DESIGN D42
-# compares: 16 warps per program at depth 1, and plane skipping at the DRAM-bound B=8 4K. Decode's
-# loop is unchanged since run 1139, which profiled the decode goal shapes.
+# A/B suffix (s1 = pipelining depth 1, l0 = the 16-row key loop before DESIGN D41, f0 = the lean
+# loop with per-tile anchors before D43, x2 = twice the KV splits of before D40, ps = zero digit
+# planes skipped) or None, the default. The first four are the verify speed-goal shapes (goal 2,
+# README) at the default (fixed anchors, D43); the rest are the A/Bs D43 compares: per-tile
+# anchors at the default and at depth 1, and fixed anchors at depth 1. Decode's loop is unchanged
+# since run 1139, which profiled the decode goal shapes.
 CASES = [(8, 1, 4096, "tcpv", 128, 8, None, 64, 4, None), (8, 1, 16384, "tcpv", 128, 8, None, 64, 4, None),
          (8, 8, 4096, "tcpv", 128, 8, None, 64, 4, None), (8, 8, 16384, "tcpv", 128, 8, None, 64, 4, None),
-         (8, 1, 4096, "tcpv", 128, 16, None, 64, 4, "s1"), (8, 1, 16384, "tcpv", 128, 16, None, 64, 4, "s1"),
-         (8, 8, 4096, "tcpv", 128, 16, None, 64, 4, "s1"), (8, 8, 4096, "tcpv", 128, 8, None, 64, 4, "ps")]
+         (8, 1, 16384, "tcpv", 128, 8, None, 64, 4, "f0"), (8, 8, 4096, "tcpv", 128, 8, None, 64, 4, "f0"),
+         (8, 1, 16384, "tcpv", 128, 8, None, 64, 4, "s1"), (8, 1, 16384, "tcpv", 128, 8, None, 64, 4, "s1f0")]
 MARK = "<!-- case {} -->"
 
 
@@ -81,8 +82,8 @@ def timer_report(fn, sms):
         fn()
     torch.cuda.synchronize()
     TM = _LAST_DEBUG["timers"].cpu().numpy().astype(np.float64)
-    pro, s1, s2, s3, s4, nt, loop, tot, g0, g1, sm, wf, ef, mx, pm, ps, uc, ul, ue, uv, ux, cf, ct = (
-        TM[:, i] for i in range(23))
+    pro, s1, s2, s3, s4, nt, loop, tot, g0, g1, sm, wf, ef, mx, pm, ps, uc, ul, ue, uv, ux, cf, ct, ar = (
+        TM[:, i] for i in range(24))
     dur = g1 - g0                                             # ns per program
     ghz = tot.sum() / dur.sum()
     span = g1.max() - g0.min()
@@ -122,7 +123,8 @@ def timer_report(fn, sms):
               f"({int((ef > 0).sum())} programs). Program us mean: {mean(us[anyf])} with a fallback "
               f"({int(anyf.sum())}), {mean(us[~anyf])} without ({int((~anyf).sum())}). "
               f"Longest tile: {mx.max() / ghz / 1e3:.1f} us (median program's longest "
-              f"{np.median(mx) / ghz / 1e3:.1f}).", "",
+              f"{np.median(mx) / ghz / 1e3:.1f}). Fixed anchors (DESIGN D43) moved in {int(ar.sum())} tiles "
+              f"({int(ar.sum()) - int((ar > 0).sum())} after a program's first move; 0 without D43).", "",
               # Where the uncertified scores sit (DESIGN D29): key columns per tile that has any.
               f"Uncertified scores: {int(ue.sum())} in {int(uc.sum())} key columns of {int(wf.sum())} tiles "
               f"({uc.sum() / max(1, wf.sum()):.2f} columns per such tile, at most {int(ux.max())}); "

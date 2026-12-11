@@ -570,7 +570,7 @@ def _pv_group(Wlo, Whi, lw, vis, g: tl.constexpr, PACK: tl.constexpr, BM: tl.con
 @triton.jit
 def _tc_pv(Mw, Ew, vis, VX, VLSB, VLOST, VBAD, nn, nmask, cc, VST, FN, DV: tl.constexpr, SW: tl.constexpr,
            SV: tl.constexpr, ANCH: tl.constexpr, PACK: tl.constexpr, BM: tl.constexpr, PSKIP: tl.constexpr,
-           PRE: tl.constexpr, base_in, Wf_in, lw_in, nlost_in):
+           PRE: tl.constexpr, base_in, Wf_in, lw_in, nlost_in, NLM: tl.constexpr):
     """One tile's P·V on tensor cores (DESIGN D9/D10, D24). Returns (TNR, TN, TNE) in the partial
     format: value N_c lies in [TN, TN + TNE] * 2^(TNR - FN).
 
@@ -587,7 +587,9 @@ def _tc_pv(Mw, Ew, vis, VX, VLSB, VLOST, VBAD, nn, nmask, cc, VST, FN, DV: tl.co
     zero and gets an empty partial; a lost V element makes e >= 1, so it is never dropped.
     With PRE (DESIGN D41), the caller has made base, Wf, lw and nlost (_lean_weights), the same
     values, and Mw, Ew are not used; lw and vis then come as int8 0/1, which the operands take
-    the same way."""
+    the same way. With NLM (DESIGN D43, one digit per MMA only), each row's count of lost weights
+    comes from an MMA of the lost-weight mask with ones, already in the (row, channel) layout,
+    instead of a row reduction across the warps; nlost_in is not used."""
     if PRE:
         base = base_in
         Wf = Wf_in
@@ -618,7 +620,10 @@ def _tc_pv(Mw, Ew, vis, VX, VLSB, VLOST, VBAD, nn, nmask, cc, VST, FN, DV: tl.co
     vm0 = nmask
     if PSKIP:
         vm0 = nmask & ((vw & 4) == 0)
-    if PRE:
+    if NLM:
+        tl.static_assert(PACK == 1)
+        nlost = nlost_in
+    elif PRE:
         nlost = nlost_in
     else:
         nlost = tl.sum(lw.to(tl.int32), axis=1).to(tl.int64)               # (M,) lost weights
@@ -661,6 +666,10 @@ def _tc_pv(Mw, Ew, vis, VX, VLSB, VLOST, VBAD, nn, nmask, cc, VST, FN, DV: tl.co
                     S7 = tl.dot(a, vb, S7, out_dtype=tl.int32)
             if b == SV - 1:                                                # lost weight x |top V digit|
                 ea = tl.dot(_pv_group(Wlo, Whi, lw, vis, SW, PACK, BM, SW), tl.abs(vb), out_dtype=tl.int32)
+        if NLM:
+            # Lost weights per row, counted by an MMA with ones (at most BN per row), in every channel.
+            nlc = tl.dot(_pv_group(Wlo, Whi, lw, vis, SW, PACK, BM, SW), tl.full((BN, cc.shape[0]), 1, tl.int8),
+                         out_dtype=tl.int32)
         acc = (S0 + (S1 << 7)).to(tl.int64)
         if SW + SV > 3:
             acc += (S2 + (S3 << 7)).to(tl.int64) << 14
@@ -718,7 +727,10 @@ def _tc_pv(Mw, Ew, vis, VX, VLSB, VLOST, VBAD, nn, nmask, cc, VST, FN, DV: tl.co
                     e += _slot_sum(rv, g, PACK, BM, 0, SW, 0)
                 if g * PACK + PACK > SW + 1:                               # visible x lost V
                     e += _slot_sum(rv, g, PACK, BM, SW + 1, SW + 2, 0)
-    e += nlost[:, None] * ((1 << SHA) - 1)
+    if NLM:
+        e += nlc.to(tl.int64) * ((1 << SHA) - 1)
+    else:
+        e += nlost[:, None] * ((1 << SHA) - 1)
     # True N in [acc - e, acc + e] * 2^base, with |acc| < 2^ANCH (ANCH = 7*SW + 7*SV + log2 BLOCK_N).
     # Re-anchor at TNR = base + ANCH, i.e. units 2^(base + ANCH - FN): a right shift by
     # sr = ANCH - FN (counted truncation) or an exact left shift. acc = e = 0 maps to 0, 0.
@@ -829,6 +841,22 @@ def _lean_weights(Mw, Ew, vis, visi, VLSB, nn, nmask, FZ, SW: tl.constexpr):
 
 
 @triton.jit
+def _fa_weights(Mw, Ew, G, vis, visi, AZ, AN, FZ, SW: tl.constexpr):
+    """The tile's weights against the split's fixed anchors (DESIGN D43), with no reduction:
+    (zt, zl, Wf, lw). zt is Z's term in units 2^(AZ - FZ) (zl: bits lost), Wf the P·V weight in
+    units 2^base, base = AN - 7 SW (lw: bits lost, as an int8 0/1). The caller guarantees
+    Ew + 23 <= AZ and G + 24 <= AN for every visible weight, so zt < 2^(FZ+1) and Wf < 2^(7 SW)."""
+    zt, zl = _floor_shift(Mw, Ew - (AZ[:, None] - FZ))
+    base = AN - 7 * SW
+    Wf, _unused = _floor_shift(Mw, G - base[:, None])
+    # Lost-weight mask as an integer (see _lean_weights): Mw >= 0, and a clamp at 62 is exact.
+    s = tl.minimum(tl.maximum(base[:, None] - G, 0), 62)
+    lwi = tl.minimum(Mw - ((Mw >> s) << s), 1) * visi
+    Wf = tl.where(vis, Wf, 0)
+    return zt, zl, Wf, lwi.to(tl.int8)
+
+
+@triton.jit
 def _clk(dep):
     """%clock64 (SM cycles), read after the int32 scalar dep is computed (DESIGN D26)."""
     return tl.inline_asm_elementwise("mov.u64 $0, %clock64;", "=l,r", [dep], dtype=tl.int64, is_pure=False, pack=1)
@@ -914,7 +942,7 @@ def _split_program(pid_m, pid_s, pid_c, Q, K, V, KVLEN, ROWS, AM, AE,
                    RERUN: tl.constexpr, PACK: tl.constexpr, EXP2T, EXP2_INT: tl.constexpr,
                    WDC: tl.constexpr, FL_DIV: tl.constexpr, TIMERS: tl.constexpr, DEFER: tl.constexpr,
                    COLMAX: tl.constexpr, CDC: tl.constexpr, PSKIP: tl.constexpr, PREF: tl.constexpr,
-                   PD: tl.constexpr, LEAN: tl.constexpr):
+                   PD: tl.constexpr, LEAN: tl.constexpr, FA: tl.constexpr, AH: tl.constexpr):
     # One program's work: row block pid_m (segment-major), KV split pid_s, channel block pid_c.
     # Segments: G independent problems (e.g. sequence x KV head), each with R_SEG query rows
     # attending its own NK_SEG keys. Rows and keys are stored segment after segment, so
@@ -1004,6 +1032,18 @@ def _split_program(pid_m, pid_s, pid_c, Q, K, V, KVLEN, ROWS, AM, AE,
         # Per-(row, key) flags (bad key, uncertified score or weight, bad V), OR-ed over the tiles and
         # reduced over keys once after the loop instead of once per tile (DESIGN D41).
         fs = tl.zeros((BLOCK_M, BLOCK_N), tl.int32)
+    if FA:
+        # Fixed anchors (DESIGN D43): Z's (AZ) and P·V's (AN, base = AN - 7 SW) hold for the whole
+        # split, set AH bits above the largest weight seen so far, so tile partials add without a
+        # rescale. Z accumulates per (row, key slot) and is reduced once after the loop. NEG
+        # anchors make the first tile with a visible key set them.
+        tl.static_assert(LEAN)
+        AZ = tl.full((BLOCK_M,), NEG, tl.int64)
+        AN = tl.full((BLOCK_M,), NEG, tl.int64)
+        ZA = tl.zeros((BLOCK_M, BLOCK_N), tl.int64)
+        ZEA = tl.zeros((BLOCK_M, BLOCK_N), tl.int64)
+        if TIMERS:
+            AR = tl.zeros((), tl.int64)          # tiles that moved an anchor
     if TIMERS:
         if USE_TC:
             cA = _clk(kmax + tl.max(qlsb, axis=0).to(tl.int32))
@@ -1104,7 +1144,38 @@ def _split_program(pid_m, pid_s, pid_c, Q, K, V, KVLEN, ROWS, AM, AE,
         if TIMERS:
             tB = _clk(tl.max(tl.max(t.to(tl.int32, bitcast=True), axis=1), axis=0))
         # ---- weights ----
-        if EXP2_INT:
+        if FA:
+            Mw, Ew, risky = _exp2_weight(t, EXP2T)
+            vlsb = tl.load(VLSB + nn, mask=nn < kmax, other=0)
+            # One reduction for both rare cases (DESIGN D43): 2 or 3 if a weight needs float64 exp2,
+            # nonzero if a weight may be above an anchor. The float64 fix moves E by at most 1, so
+            # the test takes one more bit than the exact one below. Two separate tests cost one
+            # more reduction; a branch on the second that also redoes exp2 stops Triton
+            # pipelining the K loads (offline TTGIR, DESIGN D43).
+            ovp = vis & ((Ew + 24 > AZ[:, None]) | (Ew + vlsb[None, :] + 25 > AN[:, None]))
+            code = tl.max(tl.max((risky & vis).to(tl.int32) * 2 + ovp.to(tl.int32), axis=1), axis=0)
+            if code >= 2:
+                Mw2, Ew2, risky2 = _exp2_weight_f64(t, EXP2_MARGIN)
+                Mw = tl.where(risky, Mw2, Mw)
+                Ew = tl.where(risky, Ew2, Ew)
+                risky = risky & risky2
+                if TIMERS:
+                    EF += 1
+            G = Ew + vlsb[None, :]
+            if code != 0:
+                # Raise an anchor to AH bits above the row's largest weight where one is exceeded,
+                # and the partials so far with it: a right shift, its lost bits counted. A tile
+                # with nothing above the anchors leaves all as it was.
+                TRn, gtn = tl.reduce((tl.where(vis, Ew + 23, NEG), tl.where(vis, G + 24, NEG)), 1, _max2)
+                nAZ = tl.where(TRn > AZ, TRn + AH, AZ)
+                nAN = tl.where(gtn > AN, gtn + AH, AN)
+                ZA, ZEA = _rescale(ZA, ZEA, (nAZ - AZ)[:, None])
+                PNr, PNEr = _rescale(PNr, PNEr, (nAN - AN)[:, None])
+                if TIMERS:
+                    AR += tl.max(((nAZ != AZ) | (nAN != AN)).to(tl.int64), axis=0)
+                AZ = nAZ
+                AN = nAN
+        elif EXP2_INT:
             Mw, Ew, risky = _exp2_weight(t, EXP2T)
             if tl.max(tl.max((risky & vis).to(tl.int32), axis=1), axis=0) > 0:
                 # Rare (about 2^-14 of weights): float64 exp2 for this tile.
@@ -1134,16 +1205,26 @@ def _split_program(pid_m, pid_s, pid_c, Q, K, V, KVLEN, ROWS, AM, AE,
             zt, zl = _floor_shift(Mw, Ew - (TR[:, None] - FZ))
             TZ = tl.sum(tl.where(vis, zt, 0), axis=1)
             TZE = tl.sum((zl & vis).to(tl.int64), axis=1)
-        if LEAN:
+        if FA:
+            # Against the fixed anchors: no row reduction, and Z adds up per (row, key slot).
+            visi = tl.minimum(tl.maximum(kvl[:, None] - nn[None, :], 0), 1).to(tl.int64)
+            zt, zl, Wf, lw = _fa_weights(Mw, Ew, G, vis, visi, AZ, AN, FZ, SW)
+            ZA += tl.where(vis, zt, 0)
+            ZEA += (zl & vis).to(tl.int64)
+            TNR, TN, TNE, vbad = _tc_pv(Mw, Ew, visi.to(tl.int8), VX, VLSB, VLOST, VBAD, nn, nn < kmax, cc, VST,
+                                        FN, DV, SW, SV, ANCH, PACK, BLOCK_M, PSKIP, True, AN - 7 * SW, Wf, lw, AN,
+                                        True)
+            fs = tl.maximum(fs, (vis & vbad[None, :]).to(tl.int32))
+        elif LEAN:
             # Visibility as an integer 0/1 (kvl is 0 in masked rows), for the MMA operands.
             visi = tl.minimum(tl.maximum(kvl[:, None] - nn[None, :], 0), 1).to(tl.int64)
             TR, TZ, TZE, lbase, Wf, lw, nlost = _lean_weights(Mw, Ew, vis, visi, VLSB, nn, nn < kmax, FZ, SW)
             TNR, TN, TNE, vbad = _tc_pv(Mw, Ew, visi.to(tl.int8), VX, VLSB, VLOST, VBAD, nn, nn < kmax, cc, VST,
-                                        FN, DV, SW, SV, ANCH, PACK, BLOCK_M, PSKIP, True, lbase, Wf, lw, nlost)
+                                        FN, DV, SW, SV, ANCH, PACK, BLOCK_M, PSKIP, True, lbase, Wf, lw, nlost, False)
             fs = tl.maximum(fs, (vis & vbad[None, :]).to(tl.int32))
         elif USE_TC_PV:
             TNR, TN, TNE, vbad = _tc_pv(Mw, Ew, vis, VX, VLSB, VLOST, VBAD, nn, nn < kmax, cc, VST, FN, DV,
-                                        SW, SV, ANCH, PACK, BLOCK_M, PSKIP, False, Ew, Ew, Ew, Ew)
+                                        SW, SV, ANCH, PACK, BLOCK_M, PSKIP, False, Ew, Ew, Ew, Ew, False)
             flag = tl.maximum(flag, tl.max((vis & vbad[None, :]).to(tl.int32), axis=1))
         else:
             vb = tl.load(V + nn[:, None] * DV + cc[None, :], mask=(nn < kmax)[:, None], other=0)
@@ -1159,20 +1240,28 @@ def _split_program(pid_m, pid_s, pid_c, Q, K, V, KVLEN, ROWS, AM, AE,
             TN = tl.sum(tl.where(valid, nt, 0), axis=1)
             TNE = tl.sum((nl & valid).to(tl.int64), axis=1)
         if TIMERS:
-            tD = _clk(tl.max(tl.max(TNR, axis=1), axis=0) + tl.max(TZ, axis=0).to(tl.int32))
+            if FA:
+                tD = _clk(tl.max(tl.max(TNE, axis=1), axis=0).to(tl.int32) + tl.max(tl.max(ZEA, axis=1), axis=0).to(tl.int32))
+            else:
+                tD = _clk(tl.max(tl.max(TNR, axis=1), axis=0) + tl.max(TZ, axis=0).to(tl.int32))
         # ---- merge into the running partial ----
-        nR = tl.maximum(PRr, TR)
-        a1, e1 = _rescale(PZr, PZEr, nR - PRr)
-        a2, e2 = _rescale(TZ, TZE, nR - TR)
-        PRr = nR
-        PZr = a1 + a2
-        PZEr = e1 + e2
-        nNR = tl.maximum(PNRr, TNR)
-        b1, f1 = _rescale(PNr, PNEr, (nNR - PNRr).to(tl.int64))
-        b2, f2 = _rescale(TN, TNE, (nNR - TNR).to(tl.int64))
-        PNRr = nNR
-        PNr = b1 + b2
-        PNEr = f1 + f2
+        if FA:
+            # Same anchor, same units: the tile partial adds (DESIGN D43).
+            PNr += TN
+            PNEr += TNE
+        else:
+            nR = tl.maximum(PRr, TR)
+            a1, e1 = _rescale(PZr, PZEr, nR - PRr)
+            a2, e2 = _rescale(TZ, TZE, nR - TR)
+            PRr = nR
+            PZr = a1 + a2
+            PZEr = e1 + e2
+            nNR = tl.maximum(PNRr, TNR)
+            b1, f1 = _rescale(PNr, PNEr, (nNR - PNRr).to(tl.int64))
+            b2, f2 = _rescale(TN, TNE, (nNR - TNR).to(tl.int64))
+            PNRr = nNR
+            PNr = b1 + b2
+            PNEr = f1 + f2
         if not LEAN:
             flag = tl.maximum(flag, ((tl.abs(PZr) + PZEr) >= (1 << 62)).to(tl.int32))
             flag = tl.maximum(flag, tl.max(((tl.abs(PNr) + PNEr) >= (1 << 62)).to(tl.int32), axis=1))
@@ -1187,6 +1276,14 @@ def _split_program(pid_m, pid_s, pid_c, Q, K, V, KVLEN, ROWS, AM, AE,
             NT += 1
             MX = tl.maximum(MX, tE - tP)
             tP = tE
+    if FA:
+        # The partials in the usual format (DESIGN D43): Z reduced over key slots once, and every
+        # channel at P·V's anchor, with an empty channel (exactly zero) marked as before.
+        PRr = AZ
+        PZr = tl.sum(ZA, axis=1)
+        PZEr = tl.sum(ZEA, axis=1)
+        chan = (PNr != 0) | (PNEr != 0)
+        PNRr = tl.where(chan, (AN - 7 * SW + ANCH)[:, None], NEG32).to(tl.int32)
     if TIMERS:
         cB = _clk(tl.max(tl.max(PNEr, axis=1), axis=0).to(tl.int32) + tl.max(flag, axis=0))
     if LEAN:
@@ -1270,6 +1367,8 @@ def _split_program(pid_m, pid_s, pid_c, Q, K, V, KVLEN, ROWS, AM, AE,
         tl.store(tb + 20, UX)
         tl.store(tb + 21, CF)
         tl.store(tb + 22, CT)
+        if FA:
+            tl.store(tb + 23, AR)                  # tiles that moved an anchor (DESIGN D43)
 
 
 @triton.jit
@@ -1285,7 +1384,8 @@ def _ea_split_kernel(Q, K, V, KVLEN, ROWS, AM, AE,
                      RERUN: tl.constexpr, PACK: tl.constexpr, EXP2T, EXP2_INT: tl.constexpr,
                      WDC: tl.constexpr, FL_DIV: tl.constexpr, RESET_CNT: tl.constexpr, TIMERS: tl.constexpr,
                      DEFER: tl.constexpr, DEFER_SPLIT: tl.constexpr, COLMAX: tl.constexpr, CDC: tl.constexpr,
-                     PSKIP: tl.constexpr, PREF: tl.constexpr, PD: tl.constexpr, LEAN: tl.constexpr):
+                     PSKIP: tl.constexpr, PREF: tl.constexpr, PD: tl.constexpr, LEAN: tl.constexpr,
+                     FA: tl.constexpr, AH: tl.constexpr):
     pid_s = tl.program_id(1)
     if RERUN:
         # Tier 2 (DESIGN D12, D23): the tier-1 combine appended each (row, channel block) pair to
@@ -1312,7 +1412,7 @@ def _ea_split_kernel(Q, K, V, KVLEN, ROWS, AM, AE,
                                VBAD, R_SEG, NK_SEG, NRB, FL_NCB, TM, DFL, tl.where(sub, T2BASE, 0),
                                tl.where(sub, T2CAP, ROWS), tl.where(sub, it, -1), D, DV, BLOCK_M, BLOCK_N, BLOCK_DV, FS, EXP2_MARGIN, USE_TC, SQ, SK,
                                TC_FALLBACK, USE_TC_PV, SW, SV, ANCH, RERUN, PACK, EXP2T, EXP2_INT, WDC, FL_DIV, False,
-                               DEFER, COLMAX, CDC, PSKIP, 0, PD, False)
+                               DEFER, COLMAX, CDC, PSKIP, 0, PD, False, False, 0)
     else:
         if RESET_CNT:
             # Tier 1 runs first in a step: zero tier 2's work-list count here, not with a fill launch.
@@ -1322,7 +1422,7 @@ def _ea_split_kernel(Q, K, V, KVLEN, ROWS, AM, AE,
                        PNE, FLAG, SPLIT_LEN, FZ, FN, KX, KLSB, KERR, KLOST, NKEYS, VX, VLSB, VLOST, VBAD, R_SEG, NK_SEG, NRB,
                        FL_NCB, TM, DFL, 0, ROWS, -1, D, DV, BLOCK_M, BLOCK_N, BLOCK_DV, FS, EXP2_MARGIN, USE_TC, SQ, SK,
                        TC_FALLBACK, USE_TC_PV, SW, SV, ANCH, RERUN, PACK, EXP2T, EXP2_INT, WDC, FL_DIV, TIMERS, DEFER,
-                       COLMAX, CDC, PSKIP, PREF, PD, LEAN)
+                       COLMAX, CDC, PSKIP, PREF, PD, LEAN, FA, AH)
 
 
 @triton.jit
@@ -1719,7 +1819,8 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
            sq: int = 4, num_warps: int = 4, exp2: str = "int", num_stages: int | None = None,
            maxnreg: int | None = None, timers: bool = False, defer_scores=False, col_fallback: int = 4,
            plane_skip: bool | None = None, tile_skip: bool | None = False, subsplit_cap: int | None = None,
-           prefetch: int | None = None, prefetch_dist: int = 2, lean: bool | None = None):
+           prefetch: int | None = None, prefetch_dist: int = 2, lean: bool | None = None,
+           fixed_anchor: bool | None = None, anchor_headroom: int = 4):
     """Device-level launch with no host transfers and no sync.
 
     Qt (R, d), Kt (n, d), Vt (n, dv) are int16 views of bf16 on the device; KL (R,) is int32.
@@ -1763,6 +1864,11 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
     reductions, and flags and overflow checks reduced once per program. Needs
     tensor-core scores and P·V, one digit per MMA (16-row blocks) and integer exp2. None turns it on
     exactly there, so decode blocks keep the old loop. Same bits.
+    fixed_anchor (DESIGN D43): in the lean loop, Z's and P·V's anchors hold for a whole KV split,
+    anchor_headroom bits above the largest weight seen so far, and move (with a rescale of the
+    partials) only on a tile that exceeds them. Tile partials then add without a rescale or a row
+    reduction. None follows lean. The partials differ (the same exact sums, other truncations),
+    so a certified output is the same bits; which rows certify may differ.
     Returns (OUT int32 (R, dv) or
     (G, R, dv), split_flags, combine_flags), all on the device; flags are per flattened row."""
     batched = Qt.dim() == 3
@@ -1890,6 +1996,8 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
     pref = (3 if nvidia and block_m < 16 else 0) if prefetch is None else int(prefetch)
     pref = pref if (use_tc and use_tc_pv and nvidia) else 0
     lean_ = bool((block_m >= 16) if lean is None else lean) and use_tc and use_tc_pv and pack == 1 and exp2 == "int"
+    fa_ = bool(lean_ if fixed_anchor is None else fixed_anchor) and lean_
+    assert 0 <= int(anchor_headroom) <= 16
     assert pref in (0, 1, 2, 3)
     assert 1 <= int(prefetch_dist) <= 4
 
@@ -1917,7 +2025,7 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
             RESET_CNT=tier2 and not rerun, TIMERS=bool(timers and not rerun), DEFER=defer,
             DEFER_SPLIT=bool(rerun and defer_split), COLMAX=int(col_fallback), CDC=cdc,
             PSKIP=pskip(bm, rerun), PREF=0 if rerun else pref, PD=max(1, int(prefetch_dist)),
-            LEAN=lean_ and not rerun, num_warps=nw,
+            LEAN=lean_ and not rerun, FA=fa_ and not rerun, AH=int(anchor_headroom), num_warps=nw,
             **stg)
 
     ck = split(False, block_n, use_tc_pv, vtc, sw, sv, anch, block_m, block_dv, num_warps, 0, stages)
@@ -1972,7 +2080,7 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
               block_m_t2, cbdv, 8, progs, {"num_stages": 2})
         combine(NEED, True, False)
     _LAST_DEBUG.update(timers=TMB, nsplit=nsplit, defer_flags=DFL if defer else None, prefetch=pref, lean=lean_,
-                       pskip=pskip(block_m, False))
+                       fixed_anchor=fa_, pskip=pskip(block_m, False))
     t1 = slice(0, t2base)
     _LAST_DEBUG.update(block_m=block_m, block_m_t2=block_m_t2, pack=pack, split_flags=FL, combine_flags=OF,
                        tier2_need=NEED, tier2_cnt=CNT, tier2_wl=WL, PR=PR_[t1].view(nsplit, R),
@@ -1988,7 +2096,8 @@ def attention_triton(q_bits, k_bits, v_bits, alpha, kv_len, out: str = "bf16", s
                      exp2_margin: float = 2.0 ** -26, use_tc: bool = False, sq: int = 4, sk: int = 4,
                      k_slices=None, tc_fallback: bool = True, use_tc_pv: bool = False, sw: int = 5,
                      sv: int = 3, pv_tier2: bool = True, exp2: str = "int", defer_scores=False,
-                     col_fallback: int = 4, lean: bool | None = None):
+                     col_fallback: int = 4, lean: bool | None = None, fixed_anchor: bool | None = None,
+                     anchor_headroom: int = 4):
     """numpy-level API. q: (R, d), k: (n, d), v: (n, dv) bf16 bits (uint16). Row r attends keys
     [0, kv_len[r]): causal, decode, prefill and chunked prefill all have this shape.
     Returns (out, flags); flagged rows are recomputed exactly when fallback=True."""
@@ -2012,7 +2121,8 @@ def attention_triton(q_bits, k_bits, v_bits, alpha, kv_len, out: str = "bf16", s
                          block_n=block_n, block_dv=block_dv, merge_order=merge_order, exp2_margin=exp2_margin,
                          sq=sq, k_tc=k_tc, tc_fallback=tc_fallback,
                          v_tc=tc_v_slices(v_bits, sv, dev) if use_tc_pv else None, sw=sw, pv_tier2=pv_tier2,
-                         exp2=exp2, defer_scores=defer_scores, col_fallback=col_fallback, lean=lean)
+                         exp2=exp2, defer_scores=defer_scores, col_fallback=col_fallback, lean=lean,
+                         fixed_anchor=fixed_anchor, anchor_headroom=anchor_headroom)
     flags = np.maximum(FL.amax(dim=(0, 2)).cpu().numpy(), OF.amax(dim=1).cpu().numpy()).astype(np.uint8)
     o = OUT.cpu().numpy()
     res = (o.astype(np.uint32).view(np.float32) if out == "fp32" else (o & 0xFFFF).astype(np.uint16)).copy()

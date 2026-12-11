@@ -2701,6 +2701,100 @@ Stage 2, the fixed-anchor P·V, is next. With the anchor fixed per KV split inst
 Estimated saving: about 3–4 µs of 20 per tile, about 15–20% of tier 1. That alone does not reach
 goal 2. B=1 4K (6.1×) would come within reach, but B=1 16K and B=8 4K need about 2.7× and 2.9×.
 
+## D43. Fixed anchors per KV split
+
+D42's stage 2. The lean loop (D41) anchors each tile's Z and P·V partials at that tile's largest
+weight, then rescales the running partial and the tile partial to the larger anchor and adds them.
+That costs two row reductions (the anchors), one row sum (Z, its error count and the lost-weight
+count), and the merge's per-element rescales.
+
+**The scheme.** Each 16-row program keeps two anchors per row for its whole KV split:
+- AZ for Z: Z's terms are in units 2^(AZ − FZ);
+- AN for P·V: the weights are in units 2^base, base = AN − 7 SW.
+
+Both are set AH bits (`anchor_headroom`, default 4) above the largest weight seen so far:
+AZ = max(E + 23) + AH and AN = max(E + vlsb + 24) + AH. While no visible weight exceeds them, a
+tile needs no row reduction:
+- Z's term floor(M · 2^(E − (AZ − FZ))) and its lost bit are added per (row, key slot) into two
+  (16, 64) int64 accumulators, summed once after the loop;
+- the P·V weights are cut at the fixed base (`_fa_weights`). The tile partial (TN, TNE) then comes
+  out in the split's units, and the merge is PN += TN, PNE += TNE;
+- the lost-weight count, which `_tc_pv` adds to the error as count × (2^14 − 1) per channel, is
+  one more int8 MMA of the lost-weight mask with a ones tile. It arrives already in the
+  (row, channel) layout, not as a row reduction through shared memory.
+
+The bounds are those of D41: with E + 23 ≤ AZ, a Z term is below 2^(FZ+1). With
+E + vlsb + 24 ≤ AN, a weight is below 2^(7 SW) at base. So the accumulators and the MMA sums stay
+in range, and after the loop the stored partials keep D41's format and overflow checks. The
+row's P·V exponent is AN − 7 SW + ANCH. A channel with PN = PNE = 0 is exactly zero and is
+stored as empty, as before. AH spends 4 of Z's FZ fraction bits (43 left at 16K keys) and 4 of
+N's. Certification needs far fewer.
+
+**Moving an anchor.** The anchors start at NEG, so the first tile with a visible key sets them.
+A tile with a weight above an anchor raises it to AH bits above that tile's row maximum. Z's
+accumulators and the running P·V partial are shifted right by the difference with `_rescale`,
+which counts the lost bits as error. This is the only row reduction left in the loop, and it runs
+only on such tiles.
+
+The test for it shares the existing float64-exp2 test's reduction. One int32 code per tile is
+2 · (risky weight) + (weight possibly above an anchor):
+- code ≥ 2 runs the float64 exp2 fix;
+- code ≠ 0 runs the exact anchor test and the move.
+
+The float64 fix can raise a weight's exponent by at most 1, so the shared test uses one bit more
+than the exact one. A tile the shared test flags but that exceeds nothing leaves everything as
+it was.
+
+**A pipelining trap.** The first version ran both rare cases in one branch, taken on
+max(risky | above an anchor). In the offline TTGIR, Triton then pipelined only 1 of the 4 K digit
+planes, and none of K's per-key words, scale bits and error bounds (15 async copies instead of
+33). The rest became synchronous loads at depth 2. These variants were tried:
+
+| variant | K loads pipelined |
+|---|---|
+| one branch: float64 exp2 and anchor move, on either test | no |
+| the same with only Z's, or only P·V's, anchor in the test | no |
+| no float64 exp2 branch at all (diagnostic) | no |
+| exp2 branch, then a separate anchor branch with its own reduction | yes |
+| one reduction, two branches (the default) | yes |
+
+The working pattern is that the float64 exp2 and the anchor move sit in separate branches. Why
+Triton's pipeliner behaves this way is not settled. The compile check would not catch it: it only
+measures registers, spill and shared memory. Later changes to the loop should check the async
+copies per load in the TTGIR.
+
+**Tests.** `test_fixed_anchor_partials_enclose_the_same_sums` covers D41's five lean cases plus
+"ramp", where scores rise along the keys so anchors move mid-split, each at headroom 4 and 0.
+With 0, anchors move on most tiles. Against the per-tile anchors, every case must give:
+- the same flags, and the same outputs, the reference's;
+- Z and N intervals that meet the per-tile loop's interval for every split, row and channel;
+- empty channels that enclose zero in both loops.
+
+The D41 test now compares lean with per-tile anchors against the old loop, bit for bit.
+`fixed_anchor` (default on wherever the lean loop runs) and `anchor_headroom` are launch
+options. The bench's `f0` suffix turns fixed anchors off.
+
+**Offline** (sm_120 key loop, hot path per warp per tile, outside the rare branches):
+
+| config | hot SASS | BAR | SHFL | LDS | STS | spill (B) |
+|---|---|---|---|---|---|---|
+| 128/8, per-tile anchors (`f0`) | 5,042 | 54 | 142 | 178 | 54 | 1,104 |
+| 128/8, fixed anchors | 4,826 (−4%) | 41 | 75 | 162 | 43 | 1,164 |
+| 128/8 `s1`, per-tile anchors | 5,612 | 75 | 345 | 172 | 94 | 352 |
+| 128/8 `s1`, fixed anchors | 5,057 (−10%) | 57 | 157 | 154 | 76 | 384 |
+
+The saving is smaller than D42's estimate. Three things cost back part of it:
+- the second row reduction of the shared rare-case code;
+- the lost-weight MMA;
+- the (16, 64) Z accumulators, which add registers at 255.
+
+If the barriers are what D42 suspected, 13–18 fewer of them per tile should be worth more than
+the instruction count suggests.
+
+**Run 1142** benches `f0`, `s1f0` and `s1psf0` against the new defaults. It drops the settled
+16-warp configs. The profile compares fixed and per-tile anchors at B=1 16K (depth 2 and depth 1)
+and at B=8 4K. It also counts the tiles that moved an anchor (timer slot 23).
+
 ## Open questions
 
 - **Q1. Real activations.** How wide must the score, Z and N windows be on real model

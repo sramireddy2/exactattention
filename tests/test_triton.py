@@ -484,10 +484,37 @@ def test_lean_verify_loop_changes_no_bits(case):
     bound). "many": 2 q digits, so tiles take the whole-tile recompute. "risky": seed 1 has one
     weight integer exp2 cannot certify (row 1, key 210), so a tile takes the float64 fallback.
     "bad": a NaN key and an inf value, flagged from the loop's per-key flags."""
+    from exactattn.triton_kernels import _LAST_DEBUG
+
+    Q, K, V, alpha, kv_len, sq = _lean_case(case)
+    kw = dict(splits=2, block_m=16, block_n=64, block_dv=32, device=DEVICE, fallback=False, use_tc=True,
+              use_tc_pv=True, sq=sq)
+    names = ("PR", "PZ", "PZE", "PNR", "PN", "PNE", "split_flags")
+    res = {}
+    for lean in (False, True):
+        # Per-tile anchors: fixed anchors (DESIGN D43) give other partials, tested below.
+        out, flags = attention_triton(Q, K, V, alpha, kv_len, lean=lean, fixed_anchor=False, **kw)
+        assert _LAST_DEBUG["lean"] == lean
+        res[lean] = (out, flags, [_LAST_DEBUG[x].cpu().numpy().copy() for x in names])
+    assert np.array_equal(res[True][1], res[False][1])
+    ok = res[True][1] == 0
+    assert np.array_equal(res[True][0][ok], res[False][0][ok])
+    for x, a, b in zip(names, res[False][2], res[True][2]):
+        assert np.array_equal(a, b), x
+    if case == "bad":
+        assert ok.sum() == (kv_len <= 100).sum(), res[True][1]
+    else:
+        assert ok.all(), res[True][1]
+    for i in np.flatnonzero(ok)[:4]:
+        L = int(kv_len[i])
+        assert np.array_equal(res[True][0][i], attention_row(Q[i], K[:L], V[:L], alpha)), i
+
+
+def _lean_case(case):
+    """Inputs of test_lean_verify_loop_changes_no_bits: (Q, K, V, alpha, kv_len, sq)."""
     import os
 
     from exactattn.formats import float_to_bf16_bits
-    from exactattn.triton_kernels import _LAST_DEBUG
 
     sq = 4
     if case in ("lossy", "qlost", "many"):
@@ -513,19 +540,44 @@ def test_lean_verify_loop_changes_no_bits(case):
         if case == "bad":
             K[100, 7] = 0x7FC0                                  # NaN in key 100
             V[300, 3] = 0x7F80                                  # +inf in value 300
+        if case == "ramp":
+            # Scores that rise along the keys, so later tiles exceed the anchors set by earlier
+            # ones (DESIGN D43): q and every key share a direction whose weight grows with the key.
+            K[:, 0] = float_to_bf16_bits(np.linspace(-6.0, 6.0, n).astype(np.float32))
+            Q[:, 0] = float_to_bf16_bits(np.full(16, 4.0, np.float32))
+    return Q, K, V, alpha, kv_len, sq
+
+
+def _overlap(lo1, w1, e1, lo2, w2, e2):
+    """Whether [lo1, lo1 + w1] 2^e1 and [lo2, lo2 + w2] 2^e2 (Python ints) meet."""
+    m = min(e1, e2)
+    a1, b1 = lo1 << (e1 - m), (lo1 + w1) << (e1 - m)
+    a2, b2 = lo2 << (e2 - m), (lo2 + w2) << (e2 - m)
+    return a1 <= b2 and a2 <= b1
+
+
+@pytest.mark.parametrize("case", ["lossy", "qlost", "many", "risky", "bad", "ramp"])
+@pytest.mark.parametrize("headroom", [4, 0])
+def test_fixed_anchor_partials_enclose_the_same_sums(case, headroom):
+    """DESIGN D43: tier 1 with anchors fixed per split must certify the same rows with the same
+    outputs (the reference's) as the per-tile anchors of D41, and its partials must be valid
+    enclosures of the same exact Z and N: every Z and N interval must meet the per-tile loop's, and
+    an empty channel (exactly zero) must be one in both. "ramp" makes later tiles exceed the
+    anchors, so they move mid-split; headroom 0 makes that happen on most tiles."""
+    from exactattn.triton_kernels import _LAST_DEBUG
+
+    Q, K, V, alpha, kv_len, sq = _lean_case(case)
     kw = dict(splits=2, block_m=16, block_n=64, block_dv=32, device=DEVICE, fallback=False, use_tc=True,
               use_tc_pv=True, sq=sq)
-    names = ("PR", "PZ", "PZE", "PNR", "PN", "PNE", "split_flags")
+    names = ("PR", "PZ", "PZE", "PNR", "PN", "PNE")
     res = {}
-    for lean in (False, True):
-        out, flags = attention_triton(Q, K, V, alpha, kv_len, lean=lean, **kw)
-        assert _LAST_DEBUG["lean"] == lean
-        res[lean] = (out, flags, [_LAST_DEBUG[x].cpu().numpy().copy() for x in names])
+    for fa in (False, True):
+        out, flags = attention_triton(Q, K, V, alpha, kv_len, fixed_anchor=fa, anchor_headroom=headroom, **kw)
+        assert _LAST_DEBUG["fixed_anchor"] == fa
+        res[fa] = (out, flags, [_LAST_DEBUG[x].cpu().numpy().copy() for x in names])
     assert np.array_equal(res[True][1], res[False][1])
     ok = res[True][1] == 0
     assert np.array_equal(res[True][0][ok], res[False][0][ok])
-    for x, a, b in zip(names, res[False][2], res[True][2]):
-        assert np.array_equal(a, b), x
     if case == "bad":
         assert ok.sum() == (kv_len <= 100).sum(), res[True][1]
     else:
@@ -533,6 +585,33 @@ def test_lean_verify_loop_changes_no_bits(case):
     for i in np.flatnonzero(ok)[:4]:
         L = int(kv_len[i])
         assert np.array_equal(res[True][0][i], attention_row(Q[i], K[:L], V[:L], alpha)), i
+    NEG = -(1 << 60)
+    (R0, Z0, ZE0, NR0, N0, NE0), (R1, Z1, ZE1, NR1, N1, NE1) = res[False][2], res[True][2]
+    fz, fn = int(_LAST_DEBUG["fz"]), int(_LAST_DEBUG["fn"])
+    # Splits that see a NaN or inf have no defined partial; compare the others.
+    bad = res[False][1] != 0
+    for s in range(R0.shape[0]):
+        for r in range(R0.shape[1]):
+            if bad[r]:
+                continue
+            assert (R0[s, r] > NEG // 2) == (R1[s, r] > NEG // 2), (s, r)
+            if R0[s, r] <= NEG // 2:
+                continue
+            assert ZE1[s, r] >= 0 and Z1[s, r] > 0, (s, r)
+            assert _overlap(int(Z0[s, r]), int(ZE0[s, r]), int(R0[s, r]) - fz,
+                            int(Z1[s, r]), int(ZE1[s, r]), int(R1[s, r]) - fz), (s, r)
+            for c in range(N0.shape[2]):
+                e0, e1 = NR0[s, r, c] > NEG // 2, NR1[s, r, c] > NEG // 2
+                if not e0 or not e1:
+                    # An empty channel is exactly zero: the other loop must enclose zero.
+                    if e0:
+                        assert N0[s, r, c] <= 0 <= N0[s, r, c] + NE0[s, r, c], (s, r, c)
+                    if e1:
+                        assert N1[s, r, c] <= 0 <= N1[s, r, c] + NE1[s, r, c], (s, r, c)
+                    continue
+                assert NE1[s, r, c] >= 0
+                assert _overlap(int(N0[s, r, c]), int(NE0[s, r, c]), int(NR0[s, r, c]) - fn,
+                                int(N1[s, r, c]), int(NE1[s, r, c]), int(NR1[s, r, c]) - fn), (s, r, c)
 
 
 @pytest.mark.parametrize("block_m", [16, 4, 2])
