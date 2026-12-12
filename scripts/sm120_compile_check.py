@@ -48,20 +48,14 @@ CONFIGS = {
     "tcpv m2 128/8 pd3": {**DECODE, "BLOCK_DV": 128, "num_warps": 8, "PD": 3},
     "tcpv m16 128/8 p3": {"BLOCK_DV": 128, "num_warps": 8, "PREF": 3},
     "tcpv m16 128/8 q3": {"BLOCK_DV": 128, "num_warps": 8, "SQ": 3},
-    # The verify loop before DESIGN D41, and depth 1 (bench "s1").
-    "tcpv m16 128/8 l0": {"BLOCK_DV": 128, "num_warps": 8, "LEAN": False, "FA": False},
-    # The lean loop with per-tile anchors, before DESIGN D43 (bench "f0"), and at depth 1.
-    "tcpv m16 128/8 f0": {"BLOCK_DV": 128, "num_warps": 8, "FA": False},
+    # The verify loop before DESIGN D41 (bench "l0"), at run 1141's default depth 2.
+    "tcpv m16 128/8 l0": {"BLOCK_DV": 128, "num_warps": 8, "LEAN": False, "FA": False, "num_stages": 2},
+    # The lean loop with per-tile anchors, before DESIGN D43 (bench "f0"), at depth 2 and 1, and
+    # fixed anchors at depth 2 without plane skipping (bench "s2"). The default is depth 1 with
+    # plane skipping (D43).
+    "tcpv m16 128/8 f0": {"BLOCK_DV": 128, "num_warps": 8, "FA": False, "num_stages": 2},
     "tcpv m16 128/8 s1f0": {"BLOCK_DV": 128, "num_warps": 8, "num_stages": 1, "FA": False},
-    "tcpv m16 128/8 s1": {"BLOCK_DV": 128, "num_warps": 8, "num_stages": 1},
-    # 16 warps per program (four per scheduler), and zero planes skipped in 16-row blocks (D42).
-    "tcpv m16 128/16": {"BLOCK_DV": 128, "num_warps": 16},
-    "tcpv m16 128/16 s1": {"BLOCK_DV": 128, "num_warps": 16, "num_stages": 1},
-    "tcpv m16 128/16 s1 timers": {"BLOCK_DV": 128, "num_warps": 16, "num_stages": 1, "TIMERS": True},
-    # Decode at 16 warps fits only at depth 1: depth 2 needs 104 KB of shared memory.
-    "tcpv m2 128/16 s1": {**DECODE, "BLOCK_DV": 128, "num_warps": 16, "num_stages": 1},
-    "tcpv m16 128/8 ps": {"BLOCK_DV": 128, "num_warps": 8, "PSKIP": 1},
-    "tcpv m16 128/16 s1 ps": {"BLOCK_DV": 128, "num_warps": 16, "num_stages": 1, "PSKIP": 1},
+    "tcpv m16 128/8 s2": {"BLOCK_DV": 128, "num_warps": 8, "num_stages": 2, "PSKIP": 0},
     # Uncertified score tiles recomputed whole, not by key column (DESIGN D30).
     "tcpv m16 128/8 whole": {"BLOCK_DV": 128, "num_warps": 8, "COLMAX": 0},
     # The diagnostic phase-clock build (DESIGN D26), as profile_step runs it.
@@ -94,23 +88,23 @@ def kernel_config(over):
     nw = cfg.pop("num_warps")
     ns = cfg.pop("num_stages", None)
     cfg.pop("maxnreg", None)
+    # The lean verify loop (DESIGN D41) and its fixed anchors (D43), as launch picks them.
+    cfg.setdefault("LEAN", bool(cfg["BLOCK_M"] >= 16 and cfg["PACK"] == 1 and cfg["USE_TC"] and cfg["USE_TC_PV"]
+                                and cfg["EXP2_INT"] and not cfg["RERUN"]))
+    cfg.setdefault("FA", cfg["LEAN"])
+    cfg.setdefault("AH", 2)
     if ns is None and cfg["USE_TC_PV"] and cfg["BLOCK_N"] >= 64:
-        ns = 2                                                  # as launch picks it
+        ns = 1 if cfg["FA"] else 2                              # as launch picks it (D43)
     if not cfg["USE_TC_PV"]:
         cfg.update(SW=1, SV=1)
     cfg["ANCH"] = 7 * cfg["SW"] + 7 * cfg["SV"] + (cfg["BLOCK_N"] - 1).bit_length()
     cfg["WDC"] = max(1, min(cfg["D"], (512 * nw) // (cfg["BLOCK_M"] * cfg["BLOCK_N"])))
     cfg.setdefault("CDC", max(1, min(cfg["D"], (512 * nw) // cfg["BLOCK_M"])))
-    cfg.setdefault("PSKIP", int(cfg["BLOCK_M"] < 16 and not cfg["RERUN"]))   # as launch picks it (D35; D36 off)
+    # As launch picks it (D35; D36 off; on in fixed-anchor 16-row blocks too, D43).
+    cfg.setdefault("PSKIP", int((cfg["BLOCK_M"] < 16 or cfg["FA"]) and not cfg["RERUN"]))
     # L2 prefetch of the tiles ahead (DESIGN D38), as launch picks it on NVIDIA.
     cfg.setdefault("PREF", 3 if (cfg["USE_TC"] and cfg["USE_TC_PV"] and not cfg["RERUN"] and cfg["BLOCK_M"] < 16) else 0)
     cfg.setdefault("PD", 2)
-    # The lean verify loop (DESIGN D41), as launch picks it.
-    cfg.setdefault("LEAN", bool(cfg["BLOCK_M"] >= 16 and cfg["PACK"] == 1 and cfg["USE_TC"] and cfg["USE_TC_PV"]
-                                and cfg["EXP2_INT"] and not cfg["RERUN"]))
-    # Fixed anchors in the lean loop (DESIGN D43), as launch picks them.
-    cfg.setdefault("FA", cfg["LEAN"])
-    cfg.setdefault("AH", 4)
     cfg["FL_DIV"] = 1
     return cfg, nw, ns
 

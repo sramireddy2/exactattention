@@ -1148,11 +1148,12 @@ def _split_program(pid_m, pid_s, pid_c, Q, K, V, KVLEN, ROWS, AM, AE,
             Mw, Ew, risky = _exp2_weight(t, EXP2T)
             vlsb = tl.load(VLSB + nn, mask=nn < kmax, other=0)
             # One reduction for both rare cases (DESIGN D43): 2 or 3 if a weight needs float64 exp2,
-            # nonzero if a weight may be above an anchor. The float64 fix moves E by at most 1, so
-            # the test takes one more bit than the exact one below. Two separate tests cost one
-            # more reduction; a branch on the second that also redoes exp2 stops Triton
-            # pipelining the K loads (offline TTGIR, DESIGN D43).
-            ovp = vis & ((Ew + 24 > AZ[:, None]) | (Ew + vlsb[None, :] + 25 > AN[:, None]))
+            # nonzero if a weight may be above an anchor. The float64 fix moves a risky weight's E
+            # by at most 1, so the test takes one more bit for those than the exact one below. Two
+            # separate tests cost one more reduction; a branch on the second that also redoes exp2
+            # stops Triton pipelining the K loads (offline TTGIR, DESIGN D43).
+            Eu = Ew + risky.to(tl.int64)
+            ovp = vis & ((Eu + 23 > AZ[:, None]) | (Eu + vlsb[None, :] + 24 > AN[:, None]))
             code = tl.max(tl.max((risky & vis).to(tl.int32) * 2 + ovp.to(tl.int32), axis=1), axis=0)
             if code >= 2:
                 Mw2, Ew2, risky2 = _exp2_weight_f64(t, EXP2_MARGIN)
@@ -1820,7 +1821,7 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
            maxnreg: int | None = None, timers: bool = False, defer_scores=False, col_fallback: int = 4,
            plane_skip: bool | None = None, tile_skip: bool | None = False, subsplit_cap: int | None = None,
            prefetch: int | None = None, prefetch_dist: int = 2, lean: bool | None = None,
-           fixed_anchor: bool | None = None, anchor_headroom: int = 4):
+           fixed_anchor: bool | None = None, anchor_headroom: int = 2):
     """Device-level launch with no host transfers and no sync.
 
     Qt (R, d), Kt (n, d), Vt (n, dv) are int16 views of bf16 on the device; KL (R,) is int32.
@@ -1847,7 +1848,8 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
     key columns recomputes just those keys; more, or 0, recomputes the whole tile. Same bits.
     plane_skip (DESIGN D35): tier 1 does not load a key's K and V digit planes that its flags say
     are all zero. Same bits. The default (None) skips in row blocks under 16 rows (decode), where
-    DRAM bytes bound the step; 16-row verify blocks and tier 2 are latency-bound and load them.
+    DRAM bytes bound the step, and in 16-row blocks with fixed anchors (run 1142, DESIGN D43);
+    tier 2 and other 16-row blocks are latency-bound and load them.
     tile_skip (DESIGN D36): where plane skipping is on, a K plane that no key of a key tile uses
     also skips its MMAs (row blocks under 16 rows only). Same bits. Off by default: run 1134
     measured it about 2% slower. None follows plane_skip.
@@ -1868,7 +1870,10 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
     anchor_headroom bits above the largest weight seen so far, and move (with a rescale of the
     partials) only on a tile that exceeds them. Tile partials then add without a rescale or a row
     reduction. None follows lean. The partials differ (the same exact sums, other truncations),
-    so a certified output is the same bits; which rows certify may differ.
+    so a certified output is the same bits; which rows certify may differ. Each headroom bit
+    doubles a lost weight's error bound and the weights that lose bits; 2 (run 1142's 4 left
+    rows uncertified that per-tile anchors certify). With fixed anchors and no num_stages or
+    maxnreg given, the split kernel runs at pipelining depth 1 (run 1142).
     Returns (OUT int32 (R, dv) or
     (G, R, dv), split_flags, combine_flags), all on the device; flags are per flattened row."""
     batched = Qt.dim() == 3
@@ -1973,6 +1978,7 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
     # Software-pipelining depth of the split kernel's key loop. Each stage buffers a tile's operands
     # in shared memory, so 64-key tensor-core tiles may need fewer than Triton's default.
     # Triton's default of 3 makes 64-key tensor-core tiles need 120-160 KB, over sm_120's 99 KB.
+    ns_given = num_stages is not None
     if num_stages is None and use_tc_pv and block_n >= 64:
         num_stages = 2
     stages = {} if num_stages is None else {"num_stages": num_stages}
@@ -1998,12 +2004,16 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
     lean_ = bool((block_m >= 16) if lean is None else lean) and use_tc and use_tc_pv and pack == 1 and exp2 == "int"
     fa_ = bool(lean_ if fixed_anchor is None else fixed_anchor) and lean_
     assert 0 <= int(anchor_headroom) <= 16
+    if fa_ and not ns_given and maxnreg is None:
+        # With fixed anchors, depth 1 is faster on every verify shape (run 1142, DESIGN D43).
+        stages["num_stages"] = 1
     assert pref in (0, 1, 2, 3)
     assert 1 <= int(prefetch_dist) <= 4
 
     def pskip(bm, rerun):
-        # 0 off, 1 per-key plane loads (D35), 2 also per-tile plane MMAs (D36). Tier 1 only.
-        on = bool((bm < 16) if plane_skip is None else plane_skip) and not rerun
+        # 0 off, 1 per-key plane loads (D35), 2 also per-tile plane MMAs (D36). Tier 1 only. On by
+        # default for decode blocks and for fixed-anchor 16-row blocks (run 1142, DESIGN D43).
+        on = bool((bm < 16 or fa_) if plane_skip is None else plane_skip) and not rerun
         tile = bool(on if tile_skip is None else tile_skip) and on
         return int(on) + int(tile)
 
@@ -2097,7 +2107,7 @@ def attention_triton(q_bits, k_bits, v_bits, alpha, kv_len, out: str = "bf16", s
                      k_slices=None, tc_fallback: bool = True, use_tc_pv: bool = False, sw: int = 5,
                      sv: int = 3, pv_tier2: bool = True, exp2: str = "int", defer_scores=False,
                      col_fallback: int = 4, lean: bool | None = None, fixed_anchor: bool | None = None,
-                     anchor_headroom: int = 4):
+                     anchor_headroom: int = 2):
     """numpy-level API. q: (R, d), k: (n, d), v: (n, dv) bf16 bits (uint16). Row r attends keys
     [0, kv_len[r]): causal, decode, prefill and chunked prefill all have this shape.
     Returns (out, flags); flagged rows are recomputed exactly when fallback=True."""

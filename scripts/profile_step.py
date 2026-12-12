@@ -32,16 +32,16 @@ import bench_vs_flashinfer as bench  # noqa: E402
 from exactattn.triton_kernels import _LAST_DEBUG  # noqa: E402
 
 # (T, B, n, mode, block_dv, num_warps, block_m, block_n, sq, variant). variant is the bench's
-# A/B suffix (s1 = pipelining depth 1, l0 = the 16-row key loop before DESIGN D41, f0 = the lean
-# loop with per-tile anchors before D43, x2 = twice the KV splits of before D40, ps = zero digit
-# planes skipped) or None, the default. The first four are the verify speed-goal shapes (goal 2,
-# README) at the default (fixed anchors, D43); the rest are the A/Bs D43 compares: per-tile
-# anchors at the default and at depth 1, and fixed anchors at depth 1. Decode's loop is unchanged
-# since run 1139, which profiled the decode goal shapes.
+# A/B suffix (s1 / s2 = pipelining depth 1 / 2, l0 = the 16-row key loop before DESIGN D41, f0 =
+# the lean loop with per-tile anchors before D43, x2 = twice the KV splits of before D40, ps =
+# zero digit planes skipped) or None, the default. The first four are the verify speed-goal shapes
+# (goal 2, README) at the default (fixed anchors at depth 1 with plane skipping, D43); the rest
+# compare per-tile anchors (run 1141's default, and at depth 1) and fixed anchors at depth 2.
+# Decode's loop is unchanged since run 1139, which profiled the decode goal shapes.
 CASES = [(8, 1, 4096, "tcpv", 128, 8, None, 64, 4, None), (8, 1, 16384, "tcpv", 128, 8, None, 64, 4, None),
          (8, 8, 4096, "tcpv", 128, 8, None, 64, 4, None), (8, 8, 16384, "tcpv", 128, 8, None, 64, 4, None),
-         (8, 1, 16384, "tcpv", 128, 8, None, 64, 4, "f0"), (8, 8, 4096, "tcpv", 128, 8, None, 64, 4, "f0"),
-         (8, 1, 16384, "tcpv", 128, 8, None, 64, 4, "s1"), (8, 1, 16384, "tcpv", 128, 8, None, 64, 4, "s1f0")]
+         (8, 1, 4096, "tcpv", 128, 8, None, 64, 4, "f0"), (8, 1, 16384, "tcpv", 128, 8, None, 64, 4, "s1f0"),
+         (8, 1, 16384, "tcpv", 128, 8, None, 64, 4, "s2"), (8, 8, 4096, "tcpv", 128, 8, None, 64, 4, "s1f0")]
 MARK = "<!-- case {} -->"
 
 

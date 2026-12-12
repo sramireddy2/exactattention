@@ -67,7 +67,8 @@ PAGE = 16
 # An "l0" suffix runs 16-row blocks with the key loop before DESIGN D41 (launch(lean=False)).
 # A "ps" suffix skips all-zero digit planes in 16-row blocks too (launch(plane_skip=True), D35;
 # DESIGN D42). An "f0" suffix runs the lean loop with per-tile anchors, before DESIGN D43
-# (launch(fixed_anchor=False)).
+# (launch(fixed_anchor=False)): depth 2 without plane skipping, run 1141's 16-row default. Since
+# D43, 16-row blocks default to depth 1 with plane skipping; "s2" runs them at depth 2.
 # Dropped as settled: r128, q3, 32-key tiles, padded 32/4 rows, s1l0, p3, pn, old and 16 warps
 # per program (D42).
 # A "p0" suffix turns tier 1's L2 prefetch off, "pm" keeps only its per-key words, "pn" leaves out
@@ -79,9 +80,8 @@ CONFIGS = {"int64": [(32, 4, None, "int", 16, 4, None), (32, 4, None, "f64", 16,
                   (32, 4, None, "f64", 16, 4, None)],
            "tcpv": [(64, 8, None, "int", 64, 4, None), (128, 8, None, "int", 64, 4, None),
                     (128, 8, None, "int", 64, 4, "s1"), (128, 8, None, "int", 64, 4, "x2"),
-                    (128, 8, None, "int", 64, 4, "ps"), (128, 8, None, "int", 64, 4, "s1ps"),
+                    (128, 8, None, "int", 64, 4, "s2"),
                     (128, 8, None, "int", 64, 4, "f0"), (128, 8, None, "int", 64, 4, "s1f0"),
-                    (128, 8, None, "int", 64, 4, "s1psf0"),
                     (128, 8, None, "int", 64, 4, "w"), (128, 8, None, "int", 64, 4, "p0"),
                     (128, 8, None, "int", 64, 4, "l0")]}
 
@@ -264,6 +264,8 @@ class Case:
                   fixed_anchor=fixa)
         if regs == "s1":
             kw.update(num_stages=1)
+        elif regs == "s2":
+            kw.update(num_stages=2)
         elif isinstance(regs, int):
             kw.update(maxnreg=regs, num_stages=1)
         if mode != "int64":
@@ -383,7 +385,7 @@ def main():
     lines.insert(4, "Exact cells: `ms mode [block_dv/num_warps/mBLOCK_M/exp2/nBLOCK_N/qSQ rREGS spillBYTES]` for the fastest tile config.")
     lines.insert(5, "")
     if all_cfg:
-        lines += ["", "All exact configs (the A/Bs: m16 = padded rows, f64 = float64 exp2, q3 = 3 q digits, the second number = warps per program (16 = four per scheduler, DESIGN D42), s1 = pipelining depth 1, x2 = twice the KV split count before DESIGN D40, l0 = the 16-row key loop before DESIGN D41, f0 = the lean loop with per-tile anchors (before D43), ps = all-zero digit planes skipped in 16-row blocks too (D35, D42), w = uncertified tiles recomputed whole instead of by key column, p0 = L2 prefetch off):", ""]
+        lines += ["", "All exact configs (the A/Bs: m16 = padded rows, f64 = float64 exp2, q3 = 3 q digits, the second number = warps per program (16 = four per scheduler, DESIGN D42), s1 = pipelining depth 1, s2 = depth 2, x2 = twice the KV split count before DESIGN D40, l0 = the 16-row key loop before DESIGN D41, f0 = the lean loop with per-tile anchors (before D43), ps = all-zero digit planes skipped in 16-row blocks too (D35, D42), w = uncertified tiles recomputed whole instead of by key column, p0 = L2 prefetch off):", ""]
         lines += [f"- {c}" for c in all_cfg]
     if errors:
         lines += ["", "Backend errors (first per backend and error type):", ""]

@@ -2712,7 +2712,7 @@ count), and the merge's per-element rescales.
 - AZ for Z: Z's terms are in units 2^(AZ − FZ);
 - AN for P·V: the weights are in units 2^base, base = AN − 7 SW.
 
-Both are set AH bits (`anchor_headroom`, default 4) above the largest weight seen so far:
+Both are set AH bits (`anchor_headroom`; 4 in run 1142, 2 since) above the largest weight seen so far:
 AZ = max(E + 23) + AH and AN = max(E + vlsb + 24) + AH. While no visible weight exceeds them, a
 tile needs no row reduction:
 - Z's term floor(M · 2^(E − (AZ − FZ))) and its lost bit are added per (row, key slot) into two
@@ -2727,8 +2727,10 @@ The bounds are those of D41: with E + 23 ≤ AZ, a Z term is below 2^(FZ+1). Wit
 E + vlsb + 24 ≤ AN, a weight is below 2^(7 SW) at base. So the accumulators and the MMA sums stay
 in range, and after the loop the stored partials keep D41's format and overflow checks. The
 row's P·V exponent is AN − 7 SW + ANCH. A channel with PN = PNE = 0 is exactly zero and is
-stored as empty, as before. AH spends 4 of Z's FZ fraction bits (43 left at 16K keys) and 4 of
-N's. Certification needs far fewer.
+stored as empty, as before. AH spends AH of Z's FZ fraction bits. On N it costs more: a weight
+loses bits once it is more than 11 − AH bits below the row's largest, and each lost weight's
+error bound grows by 2^AH. Run 1142 showed this matters at AH = 4 (see below); the default is
+now 2.
 
 **Moving an anchor.** The anchors start at NEG, so the first tile with a visible key sets them.
 A tile with a weight above an anchor raises it to AH bits above that tile's row maximum. Z's
@@ -2741,9 +2743,9 @@ The test for it shares the existing float64-exp2 test's reduction. One int32 cod
 - code ≥ 2 runs the float64 exp2 fix;
 - code ≠ 0 runs the exact anchor test and the move.
 
-The float64 fix can raise a weight's exponent by at most 1, so the shared test uses one bit more
-than the exact one. A tile the shared test flags but that exceeds nothing leaves everything as
-it was.
+The float64 fix can raise a risky weight's exponent by at most 1, so for risky weights the
+shared test uses one bit more than the exact one. (Run 1142 used the extra bit for every
+weight.) A tile the shared test flags but that exceeds nothing leaves everything as it was.
 
 **A pipelining trap.** The first version ran both rare cases in one branch, taken on
 max(risky | above an anchor). In the offline TTGIR, Triton then pipelined only 1 of the 4 K digit
@@ -2794,6 +2796,76 @@ the instruction count suggests.
 **Run 1142** benches `f0`, `s1f0` and `s1psf0` against the new defaults. It drops the settled
 16-warp configs. The profile compares fixed and per-tile anchors at B=1 16K (depth 2 and depth 1)
 and at B=8 4K. It also counts the tiles that moved an anchor (timer slot 23).
+
+### Run 1142
+
+Run 1142 (88242d5, jobs 16968636 and 16969544, 2026-12-11) passed every stage. The segment tests
+passed on their second attempt, after one timeout. The fixture was ALL MATCH, and every bench row
+was certified with no changed bits. Decode is unchanged (goal 1: 1.74×, 1.80×, 1.92×, 1.74×).
+
+Verify, ms per step, with tier 1's uncertified (row, channel block) pairs in brackets (rerun by
+tier 2):
+
+| shape | `f0` (per-tile, depth 2) | fixed, depth 2 | `s1f0` | fixed `s1` | `s1psf0` | fixed `s1ps` |
+|---|---|---|---|---|---|---|
+| B=1 1K | 0.046 [0] | 0.082 [1] | 0.040 [0] | 0.073 [1] | 0.040 [0] | 0.073 [1] |
+| B=1 4K | 0.082 [0] | 0.105 [1] | 0.076 [0] | 0.090 [1] | 0.074 [0] | 0.089 [1] |
+| B=1 16K | 0.287 [2] | 0.277 [2] | 0.280 [2] | 0.248 [2] | 0.269 [2] | 0.238 [2] |
+| B=8 1K | 0.139 [0] | 0.159 [1] | 0.123 [0] | 0.126 [1] | 0.121 [0] | 0.124 [1] |
+| B=8 4K | 0.489 [3] | 0.471 [3] | 0.511 [3] | 0.440 [3] | 0.500 [3] | 0.434 [3] |
+| B=8 16K | 1.510 [5] | 1.476 [6] | 1.661 [5] | 1.420 [6] | 1.629 [5] | 1.399 [6] |
+
+**Tier 1 got faster as predicted, more at depth 1.** Per tile, from the profile's phase clocks:
+
+| | scores | weights | partial | merge | rest | tile |
+|---|---|---|---|---|---|---|
+| B=1 16K `f0` | 1.25 | 1.74 | 5.32 | 1.90 | 9.40 | 19.6 µs |
+| B=1 16K fixed, depth 2 | 1.06 | 2.20 | 4.32 | 0.30 | 9.76 | 17.6 µs |
+| B=1 16K `s1f0` | 6.48 | 2.02 | 8.68 | 1.16 | 1.24 | 19.6 µs |
+| B=1 16K fixed `s1` | 6.41 | 2.66 | 6.05 | 0.24 | 1.06 | 16.4 µs |
+
+The merge is gone, the partial phase lost the row reductions, and the weights phase gained the
+shared rare-case test. Anchors almost only moved on each program's first tile: 193 moves in 192
+programs at B=1 16K, 514 in 512 at B=8 4K, 968 in 960 at B=8 16K. So after the first tile the
+anchor branch is all but free. At depth 1 the long shapes are
+11–14% faster than per-tile anchors (B=1 16K 0.269 → 0.238, B=8 4K 0.500 → 0.434, B=8 16K 1.629
+→ 1.399). With fixed anchors, depth 1 plus plane skipping beats depth 2 on every verify shape.
+
+**But the short shapes got slower**, by one tier-2 item each. Tier 2 costs a fixed 25–35 µs
+whatever its size, which is a third of a B=1 4K step. The headroom caused it. The weight digits
+cover 7 SW = 35 bits below AN, so a weight loses bits once it is more than 11 − AH bits below the
+row's largest:
+- at AH = 4, that is about 5% of randn weights, against about 0.0005% at AH = 0;
+- each lost weight's error bound is 2^AH times larger.
+
+Offline, on 40 seeds of the bench's B=1 1K verify data (CPU interpreter, so other random draws
+than the GPU's), tier 1 left these pairs uncertified:
+
+| | per-tile anchors | AH = 4 | AH = 2 | AH = 1 | AH = 0 |
+|---|---|---|---|---|---|
+| pairs | 14 | 16 | 14 | 14 | 14 |
+
+At B=1 4K, 6 seeds: 1 pair in every variant. AH = 2 fails the same rows as per-tile anchors.
+
+**Changes for run 1143:**
+- `anchor_headroom` defaults to 2.
+- The shared rare-case test now adds its extra bit only for risky weights, the ones the float64
+  fix can raise. At AH = 2 an anchor then moves only when a weight is more than 2 binades above
+  the first tile's largest.
+- 16-row blocks with fixed anchors default to depth 1 with plane skipping (the old `s1ps`).
+- The bench drops `ps`, `s1ps` and `s1psf0` and adds `s2` (fixed anchors at depth 2). `f0` is now
+  run 1141's verify default: per-tile anchors, depth 2, no plane skipping.
+- The profile compares the default with `f0` at B=1 4K, `s1f0` at B=1 16K and B=8 4K, and `s2`
+  at B=1 16K.
+
+Goal 2 after run 1142 (best config each, against FlashInfer):
+- B=1 4K: 0.074 ms (`s1psf0`), 6.2×.
+- B=1 16K: 0.238 (`s1ps`), 11.3×.
+- B=8 4K: 0.434 (`s1ps`), 13.2×.
+- B=8 16K: 1.399 (`s1ps`), 3.9×, met.
+
+Without the extra tier-2 item, fixed anchors should put B=1 4K at about 0.068 ms, against a
+0.060 bar. Tier 2's fixed cost is the next lever for the small shapes.
 
 ## Open questions
 
