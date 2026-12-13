@@ -2909,6 +2909,60 @@ The other two shapes are far from the bar. B=8 4K is bound by DRAM reads of the 
 (D41). At B=1 16K the 2048 tiles at about 16 µs each fill 176 SMs for about 190 µs, so tier 1
 alone is at 9×. Meeting 5× there needs a tile about twice as cheap, not a tuning step.
 
+## D44. Tier 1's combine in lanes
+
+The plan after run 1143 was to fold the combine into the split kernel, with the last split
+program of a row block doing the merge. The static SASS (sm_120, no GPU) shows that the combine's
+7 µs is not launch overhead.
+
+**Where the time goes:**
+- The merge loop is 170 instructions per KV split, and each thread merges all 22 splits in turn.
+- The epilogue (the two certified divisions per output) is about 900 more.
+- A program is 4 warps on 128 SMs, one warp per scheduler, so almost every instruction waits on
+  the one before it. About 4,660 instructions at about 3.4 cycles each is 7 µs at 2.28 GHz.
+
+Folding that chain into the split kernel would put the same serial work on the tail of the
+split kernel, on 8 programs instead of 128. So the chain itself has to get shorter.
+
+**Scheme:**
+- Each row's splits are spread over LANES lanes (`_combine_lanes`). Lane j merges the splits at
+  merge-order positions j, j + LANES, ... with the old merge.
+- Then the lanes merge at once: each rescales to the row's largest exponent, and the lanes add.
+  This is D39's sub-split lane merge, applied per row.
+- Overflow flags accumulate per element and reduce once after the loop, not per split.
+- The lane sum is flagged when the sum of (|a| + e) >> 6, plus one per lane, reaches 2^56. Below
+  that, the true sum of |a| + e is under 2^62, and the check cannot overflow for up to 64 lanes.
+- Any order or grouping encloses the same exact sums. A certified output is therefore the same
+  bits, though which rows certify could differ.
+- Tier 2's combine keeps the serial merge.
+
+**Layout:** a thread must hold one (row, lane, channel) element. With 4 rows x 8 lanes x 32
+channels on 8 warps, each thread held 4 elements and issued about as many instructions as the
+serial merge. That lowers latency only by doubling the warps per scheduler. One row per
+program solves this: 1 row x 8 lanes x 32 channels is 256 threads, 8 warps.
+
+Static SASS per thread (`launch` default for 8 or more splits, against the serial merge):
+
+| config | registers | loop per step | steps at 22 splits | rest | chain |
+|---|---|---|---|---|---|
+| serial, 4 rows, 4 warps | 60 | 170 | 22 | 918 | about 4,660 |
+| 4 rows x 8 lanes, 8 warps | 168 | 363 | 3 | 3,317 | about 4,410 |
+| 1 row x 8 lanes, 8 warps | 64 | 193 | 3 | 1,167 | about 1,750 |
+| 1 row x 16 lanes, 16 warps | 64 | 197 | 2 | 1,195 | about 1,590 |
+
+The default is min(8, the split count rounded up to a power of two) lanes, with 4 // lanes rows
+per program (at least one) and one warp per 32 elements. At B=1 4K that makes 512 programs of 8
+warps, at most four per SM by registers. `launch(combine_lanes=1)` (bench and profile token
+`c1`) runs the serial merge.
+
+**Tests:** `test_combine_lanes_change_no_bits` runs 1, 2, 8 and 64 lanes against the one-split
+serial result and the exact reference. It covers both P·V paths, 5 and 10 splits, a shuffled merge
+order, and lanes left empty. Every other multi-split test now runs the lane merge too.
+
+**Run 1144** measures the combine kernel with and without lanes, at verify B=1 4K and B=8 16K
+and at decode B=32 4K. The chain estimate says about 7 µs → 3 µs at B=1 4K. That would put it
+at about 0.064 ms, still above the 0.060 bar.
+
 ## Open questions
 
 - **Q1. Real activations.** How wide must the score, Z and N windows be on real model

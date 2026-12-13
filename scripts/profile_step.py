@@ -34,14 +34,14 @@ from exactattn.triton_kernels import _LAST_DEBUG  # noqa: E402
 # (T, B, n, mode, block_dv, num_warps, block_m, block_n, sq, variant). variant is the bench's
 # A/B suffix (s1 / s2 = pipelining depth 1 / 2, l0 = the 16-row key loop before DESIGN D41, f0 =
 # the lean loop with per-tile anchors before D43, x2 = twice the KV splits of before D40, ps =
-# zero digit planes skipped) or None, the default. The first four are the verify speed-goal shapes
-# (goal 2, README) at the default (fixed anchors at depth 1 with plane skipping, D43); the rest
-# compare per-tile anchors (run 1141's default, and at depth 1) and fixed anchors at depth 2.
-# Decode's loop is unchanged since run 1139, which profiled the decode goal shapes.
+# zero digit planes skipped, c1 = the serial tier-1 combine before D44) or None, the default. The
+# first four are the verify speed-goal shapes (goal 2, README) at the default (fixed anchors at
+# depth 1 with plane skipping, D43, and the 8-lane combine, D44); the rest compare the combine
+# kernel's time with the serial merge, at verify B=1 4K and B=8 16K and at decode B=32 4K.
 CASES = [(8, 1, 4096, "tcpv", 128, 8, None, 64, 4, None), (8, 1, 16384, "tcpv", 128, 8, None, 64, 4, None),
          (8, 8, 4096, "tcpv", 128, 8, None, 64, 4, None), (8, 8, 16384, "tcpv", 128, 8, None, 64, 4, None),
-         (8, 1, 4096, "tcpv", 128, 8, None, 64, 4, "f0"), (8, 1, 16384, "tcpv", 128, 8, None, 64, 4, "s1f0"),
-         (8, 1, 16384, "tcpv", 128, 8, None, 64, 4, "s2"), (8, 8, 4096, "tcpv", 128, 8, None, 64, 4, "s1f0")]
+         (8, 1, 4096, "tcpv", 128, 8, None, 64, 4, "c1"), (8, 8, 16384, "tcpv", 128, 8, None, 64, 4, "c1"),
+         (1, 32, 4096, "tcpv", 128, 8, None, 64, 4, None), (1, 32, 4096, "tcpv", 128, 8, None, 64, 4, "c1")]
 MARK = "<!-- case {} -->"
 
 

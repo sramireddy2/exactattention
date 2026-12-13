@@ -69,6 +69,7 @@ PAGE = 16
 # DESIGN D42). An "f0" suffix runs the lean loop with per-tile anchors, before DESIGN D43
 # (launch(fixed_anchor=False)): depth 2 without plane skipping, run 1141's 16-row default. Since
 # D43, 16-row blocks default to depth 1 with plane skipping; "s2" runs them at depth 2.
+# A "c1" suffix runs tier 1's combine with one serial merge per row instead of 8 lanes (DESIGN D44).
 # Dropped as settled: r128, q3, 32-key tiles, padded 32/4 rows, s1l0, p3, pn, old and 16 warps
 # per program (D42).
 # A "p0" suffix turns tier 1's L2 prefetch off, "pm" keeps only its per-key words, "pn" leaves out
@@ -83,7 +84,7 @@ CONFIGS = {"int64": [(32, 4, None, "int", 16, 4, None), (32, 4, None, "f64", 16,
                     (128, 8, None, "int", 64, 4, "s2"),
                     (128, 8, None, "int", 64, 4, "f0"), (128, 8, None, "int", 64, 4, "s1f0"),
                     (128, 8, None, "int", 64, 4, "w"), (128, 8, None, "int", 64, 4, "p0"),
-                    (128, 8, None, "int", 64, 4, "l0")]}
+                    (128, 8, None, "int", 64, 4, "l0"), (128, 8, None, "int", 64, 4, "c1")]}
 
 
 def time_step(fn, iters: int, warmup: int = 3):
@@ -218,6 +219,9 @@ class Case:
         lean = None                                                         # DESIGN D41 A/B
         pskip = None                                                        # DESIGN D42 A/B
         fixa = None                                                         # DESIGN D43 A/B
+        lanes = None                                                        # DESIGN D44 A/B
+        if isinstance(regs, str) and regs.endswith("c1"):
+            lanes, regs = 1, regs[:-2] or None
         if isinstance(regs, str) and regs.endswith("f0"):
             fixa, regs = False, regs[:-2] or None
         if isinstance(regs, str) and regs.endswith("ps"):
@@ -261,7 +265,7 @@ class Case:
         kw = dict(splits=splits, block_m=block_m, block_n=block_n, block_dv=block_dv,
                   num_warps=num_warps, exp2=exp2, timers=timers, defer_scores=defer, col_fallback=colf,
                   prefetch=pf, prefetch_dist=pd, lean=lean, plane_skip=pskip,
-                  fixed_anchor=fixa)
+                  fixed_anchor=fixa, combine_lanes=lanes)
         if regs == "s1":
             kw.update(num_stages=1)
         elif regs == "s2":
@@ -385,7 +389,7 @@ def main():
     lines.insert(4, "Exact cells: `ms mode [block_dv/num_warps/mBLOCK_M/exp2/nBLOCK_N/qSQ rREGS spillBYTES]` for the fastest tile config.")
     lines.insert(5, "")
     if all_cfg:
-        lines += ["", "All exact configs (the A/Bs: m16 = padded rows, f64 = float64 exp2, q3 = 3 q digits, the second number = warps per program (16 = four per scheduler, DESIGN D42), s1 = pipelining depth 1, s2 = depth 2, x2 = twice the KV split count before DESIGN D40, l0 = the 16-row key loop before DESIGN D41, f0 = the lean loop with per-tile anchors (before D43), ps = all-zero digit planes skipped in 16-row blocks too (D35, D42), w = uncertified tiles recomputed whole instead of by key column, p0 = L2 prefetch off):", ""]
+        lines += ["", "All exact configs (the A/Bs: m16 = padded rows, f64 = float64 exp2, q3 = 3 q digits, the second number = warps per program (16 = four per scheduler, DESIGN D42), s1 = pipelining depth 1, s2 = depth 2, x2 = twice the KV split count before DESIGN D40, l0 = the 16-row key loop before DESIGN D41, f0 = the lean loop with per-tile anchors (before D43), ps = all-zero digit planes skipped in 16-row blocks too (D35, D42), c1 = the serial tier-1 combine before D44, w = uncertified tiles recomputed whole instead of by key column, p0 = L2 prefetch off):", ""]
         lines += [f"- {c}" for c in all_cfg]
     if errors:
         lines += ["", "Backend errors (first per backend and error type):", ""]

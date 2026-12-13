@@ -61,6 +61,31 @@ def test_split_counts_and_merge_orders_identical():
         assert np.array_equal(base[r], attention_row(Q[r], K[:L], V[:L], alpha))
 
 
+
+@pytest.mark.parametrize("lanes", [1, 2, 8, 64])
+def test_combine_lanes_change_no_bits(lanes):
+    """DESIGN D44: tier 1's combine with each row's KV splits spread over lanes gives the same
+    certified bits as one serial merge, for any merge order. 64 lanes over 5 or 10 splits leave
+    most lanes empty, and the serial merge's 4-row combine blocks leave the second half empty."""
+    rng = np.random.default_rng(44)
+    d, dv, R, n = 64, 64, 6, 300
+    Q, K, V = bf16(rng, (R, d), "outlier"), bf16(rng, (n, d), "outlier"), bf16(rng, (n, dv), "wide")
+    kv_len = np.array([300, 299, 150, 64, 9, 1])
+    alpha = default_alpha(d)
+    for tc in (False, True):
+        kw = dict(block_m=2, block_n=32, block_dv=32, device=DEVICE, fallback=False, use_tc=tc, use_tc_pv=tc)
+        base, f0 = attention_triton(Q, K, V, alpha, kv_len, splits=1, combine_lanes=1, **kw)
+        assert (f0 == 0).sum() >= R - 1, (tc, f0)
+        for r in np.flatnonzero(f0 == 0):
+            L = int(kv_len[r])
+            assert np.array_equal(base[r], attention_row(Q[r], K[:L], V[:L], alpha)), (tc, r)
+        for splits, order in ((7, [3, 0, 2, 4, 1]), (10, None)):
+            got, f = attention_triton(Q, K, V, alpha, kv_len, splits=splits, merge_order=order,
+                                      combine_lanes=lanes, **kw)
+            ok = (f == 0) & (f0 == 0)
+            assert ok.sum() >= R - 1, (tc, splits, f, f0)
+            assert np.array_equal(got[ok], base[ok]), (tc, splits)
+
 def test_fp32_output():
     rng = np.random.default_rng(9)
     d, dv, R, n = 32, 16, 3, 50
