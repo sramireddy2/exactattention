@@ -119,7 +119,10 @@ Goal 1 is met on all four shapes at the default (128-channel, 8-warp tiles; `lau
 split count). The margin at B=32 4K is about 1.5%, inside the run-to-run spread.
 
 Goal 2 is met on one of four shapes. Fixed anchors (DESIGN D43) made verify 5–17% faster than the
-old default. B=1 4K is 8 µs over the bar; the separate combine kernel costs about that much.
+old default. B=1 4K is 3–8 µs over the bar, depending on how fast FlashInfer measures in that
+run (0.012 or 0.013 ms). Of its 65 µs step, the split kernel takes 53, the combine 7 and a Q copy
+2. Merging each row's splits in parallel lanes made the combine slower on every shape, so it was
+reverted (DESIGN D44, run 1144).
 At verify B=8 4K the exact cache (about 925 bytes per key and head, 242 MB) no longer fits in L2,
 so reading it from DRAM alone takes about as long as the 5× bar allows (DESIGN D41). At B=1 16K
 tier 1 alone runs at about 9×, so meeting the bar there needs a tile about twice as cheap.

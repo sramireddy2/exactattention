@@ -109,19 +109,14 @@ def kernel_config(over):
     return cfg, nw, ns
 
 
-# The combine kernel as launch builds it. Tier 1: one row x 8 lanes x 32 channels, 8 warps
-# (DESIGN D44; 8 lanes from 8 KV splits up). Tier 2 and the serial tier-1 merge: 4 rows x 32
-# channels, 4 warps (DESIGN D22).
-COMBINE = dict(DV=128, BLOCK_M=1, BLOCK_DV=32, P=8, QMIN=-133, OUT_FP32=False, RERUN=False,
-               WRITE_NEED=True, FL_DIV=4, DEFER=False, LANES=8, num_warps=8)
-SERIAL = {"BLOCK_M": 4, "LANES": 1, "num_warps": 4}
+# The combine kernel as launch builds it: 4 rows x 32 channels, 4 warps (DESIGN D22).
+COMBINE = dict(DV=128, BLOCK_M=4, BLOCK_DV=32, P=8, QMIN=-133, OUT_FP32=False, RERUN=False,
+               WRITE_NEED=True, FL_DIV=4, DEFER=False, num_warps=4)
 COMBINE_CONFIGS = {
     "combine tier1 bf16": {},
     "combine tier1 fp32": {"P": 24, "QMIN": -149, "OUT_FP32": True},
     "combine tier1 defer": {"DEFER": True},
-    "combine tier1 l2": {"BLOCK_M": 2, "LANES": 2, "num_warps": 4},
-    "combine tier1 serial": SERIAL,
-    "combine tier2": {**SERIAL, "RERUN": True, "WRITE_NEED": False},
+    "combine tier2": {"RERUN": True, "WRITE_NEED": False},
 }
 PTR_COMBINE = {"PR": "*i64", "PZ": "*i64", "PZE": "*i64", "PNR": "*i64", "PN": "*i64", "PNE": "*i64",
                "ORDER": "*i64", "OUT": "*i32", "OFLAG": "*i32", "NEED": "*i32", "FLAG": "*i32",

@@ -1427,89 +1427,10 @@ def _ea_split_kernel(Q, K, V, KVLEN, ROWS, AM, AE,
 
 
 @triton.jit
-def _combine_lanes(PR, PZ, PZE, PNR, PN, PNE, ORDER, NSPLIT, ROWS, FLAG, FL_NCB, DFL, pid_m, pid_c, cc,
-                   DV: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_DV: tl.constexpr, LANES: tl.constexpr,
-                   WRITE_NEED: tl.constexpr, FL_DIV: tl.constexpr, DEFER: tl.constexpr):
-    """Tier 1's merge of the KV split partials with the splits spread over LANES lanes per row
-    (DESIGN D44). Lane j of a row merges the splits at merge-order positions j, j + LANES, ...,
-    then the lanes merge at once: every lane rescales to the row's largest exponent and the lanes
-    add. The serial chain is LANES times shorter than one merge per split, and each thread holds
-    several independent lanes. Any order or grouping encloses the same exact sums, so a certified
-    output is the same bits.
-    Overflow: a merged lane stays below 2^62 in magnitude plus error (flagged otherwise). The
-    lane sum is flagged when the sum of (|a| + e) >> 6, plus one per lane, reaches 2^56: below
-    that, sum(|a| + e) < 2^62, and the check itself cannot overflow for up to 64 lanes.
-    Returns R, Z, ZE (BLOCK_M,), NR, N, NE (BLOCK_M, BLOCK_DV) and the flag, split flag and
-    deferral flag per row, as the serial merge leaves them."""
-    ML: tl.constexpr = BLOCK_M * LANES
-    ml = tl.arange(0, ML)
-    lane = ml % LANES
-    rows = pid_m * BLOCK_M + ml // LANES
-    rmask = rows < ROWS
-    R = tl.full((ML,), NEG, tl.int64)
-    Z = tl.zeros((ML,), tl.int64)
-    ZE = tl.zeros((ML,), tl.int64)
-    NR = tl.full((ML, BLOCK_DV), NEG, tl.int64)
-    N = tl.zeros((ML, BLOCK_DV), tl.int64)
-    NE = tl.zeros((ML, BLOCK_DV), tl.int64)
-    ovz = tl.zeros((ML,), tl.int32)
-    ovn = tl.zeros((ML, BLOCK_DV), tl.int32)
-    sflag = tl.zeros((ML,), tl.int32)
-    dflag = tl.zeros((ML,), tl.int32)
-    for i in tl.range(0, tl.cdiv(NSPLIT, LANES), num_stages=3):
-        si = i * LANES + lane
-        lmask = rmask & (si < NSPLIT)
-        s = tl.load(ORDER + si, mask=lmask, other=0)
-        off = s * ROWS + rows
-        if WRITE_NEED:
-            sflag = tl.maximum(sflag, tl.load(FLAG + off * FL_NCB + pid_c // FL_DIV, mask=lmask, other=0))
-            if DEFER:
-                dflag = tl.maximum(dflag, tl.load(DFL + off, mask=lmask, other=0))
-        sR = tl.load(PR + off, mask=lmask, other=NEG)
-        sZ = tl.load(PZ + off, mask=lmask, other=0)
-        sZE = tl.load(PZE + off, mask=lmask, other=0)
-        o2 = off[:, None] * DV + cc[None, :]
-        sNR = tl.load(PNR + o2, mask=lmask[:, None], other=NEG)
-        sN = tl.load(PN + o2, mask=lmask[:, None], other=0)
-        sNE = tl.load(PNE + o2, mask=lmask[:, None], other=0)
-        nR = tl.maximum(R, sR)
-        a1, e1 = _rescale(Z, ZE, nR - R)
-        a2, e2 = _rescale(sZ, sZE, nR - sR)
-        R = nR
-        Z = a1 + a2
-        ZE = e1 + e2
-        nNR = tl.maximum(NR, sNR)
-        b1, f1 = _rescale(N, NE, nNR - NR)
-        b2, f2 = _rescale(sN, sNE, nNR - sNR)
-        NR = nNR
-        N = b1 + b2
-        NE = f1 + f2
-        # Kept per element and reduced once after the loop, not per split.
-        ovz = tl.maximum(ovz, ((tl.abs(Z) + ZE) >= (1 << 62)).to(tl.int32))
-        ovn = tl.maximum(ovn, ((tl.abs(N) + NE) >= (1 << 62)).to(tl.int32))
-    R2 = tl.reshape(R, (BLOCK_M, LANES))
-    gR = tl.max(R2, axis=1)
-    a, e = _rescale(tl.reshape(Z, (BLOCK_M, LANES)), tl.reshape(ZE, (BLOCK_M, LANES)), gR[:, None] - R2)
-    cz = tl.sum(((tl.abs(a) + e) >> 6) + 1, axis=1) >= (1 << 56)
-    NR3 = tl.reshape(NR, (BLOCK_M, LANES, BLOCK_DV))
-    gNR = tl.max(NR3, axis=1)
-    b, f = _rescale(tl.reshape(N, (BLOCK_M, LANES, BLOCK_DV)), tl.reshape(NE, (BLOCK_M, LANES, BLOCK_DV)),
-                    gNR[:, None, :] - NR3)
-    cn = tl.sum(((tl.abs(b) + f) >> 6) + 1, axis=1) >= (1 << 56)
-    flag = tl.max(tl.reshape(ovz, (BLOCK_M, LANES)), axis=1)
-    flag = tl.maximum(flag, tl.max(tl.max(tl.reshape(ovn, (BLOCK_M, LANES, BLOCK_DV)), axis=2), axis=1))
-    flag = tl.maximum(flag, cz.to(tl.int32))
-    flag = tl.maximum(flag, tl.max(cn.to(tl.int32), axis=1))
-    return (gR, tl.sum(a, axis=1), tl.sum(e, axis=1), gNR, tl.sum(b, axis=1), tl.sum(f, axis=1), flag,
-            tl.max(tl.reshape(sflag, (BLOCK_M, LANES)), axis=1), tl.max(tl.reshape(dflag, (BLOCK_M, LANES)), axis=1))
-
-
-@triton.jit
 def _ea_combine_kernel(PR, PZ, PZE, PNR, PN, PNE, ORDER, NSPLIT, ROWS, FZ, FN, OUT, OFLAG, NEED, FLAG, FL_NCB, CNT, WL,
                        DFL, NCCB, NRP, NS2, T2CAP, T2BASE, DV: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_DV: tl.constexpr,
                        P: tl.constexpr, QMIN: tl.constexpr, OUT_FP32: tl.constexpr,
-                       RERUN: tl.constexpr, WRITE_NEED: tl.constexpr, FL_DIV: tl.constexpr, DEFER: tl.constexpr,
-                       LANES: tl.constexpr = 1):
+                       RERUN: tl.constexpr, WRITE_NEED: tl.constexpr, FL_DIV: tl.constexpr, DEFER: tl.constexpr):
     # Tier 1 with WRITE_NEED also writes tier 2's work (DESIGN D12, D16, D23): NEED = this
     # combine's flag set and no split flagged the pair (FLAG), fused here instead of torch ops, and
     # each such pair appended to the work list WL (CNT counts them; tier 1's split zeroed it).
@@ -1550,82 +1471,76 @@ def _ea_combine_kernel(PR, PZ, PZE, PNR, PN, PNE, ORDER, NSPLIT, ROWS, FZ, FN, O
         nsp = tl.where(t2, (NS2 + BLOCK_M - 1) // BLOCK_M, NSPLIT)
     cc = pid_c * BLOCK_DV + tl.arange(0, BLOCK_DV)
     if go:
-        if LANES > 1:
-            # Tier 1 with the KV splits spread over LANES lanes per row (DESIGN D44).
-            R, Z, ZE, NR, N, NE, flag, sflag, dflag = _combine_lanes(
-                PR, PZ, PZE, PNR, PN, PNE, ORDER, NSPLIT, ROWS, FLAG, FL_NCB, DFL, pid_m, pid_c, cc, DV,
-                BLOCK_M, BLOCK_DV, LANES, WRITE_NEED, FL_DIV, DEFER)
-        else:
-            R = tl.full((BLOCK_M,), NEG, tl.int64)
-            Z = tl.zeros((BLOCK_M,), tl.int64)
-            ZE = tl.zeros((BLOCK_M,), tl.int64)
-            NR = tl.full((BLOCK_M, BLOCK_DV), NEG, tl.int64)
-            N = tl.zeros((BLOCK_M, BLOCK_DV), tl.int64)
-            NE = tl.zeros((BLOCK_M, BLOCK_DV), tl.int64)
-            flag = tl.zeros((BLOCK_M,), tl.int32)
-            sflag = tl.zeros((BLOCK_M,), tl.int32)
-            dflag = tl.zeros((BLOCK_M,), tl.int32)
-            tflag = tl.zeros((BLOCK_M,), tl.int32)
-            # Pipelined: the partials of later splits load (cp.async) while this one merges.
-            for i in tl.range(nsp, num_stages=3):
-                if RERUN:
-                    # A sub-split item merges its sub-splits in index order: the bits cannot depend on it.
-                    s = tl.load(ORDER + tl.minimum(i, NSPLIT - 1), mask=it < 0, other=0)
-                    li = i * BLOCK_M + ar                          # each lane's sub-split
-                    off = tl.where(t2, T2BASE + li * T2CAP + it, s * ROWS + rows)
-                    lmask = (ownv & (li < NS2)) | rowm
-                    tflag = tl.maximum(tflag, tl.load(FLAG + off * FL_NCB + pid_c // FL_DIV, mask=lmask & t2v, other=0))
-                else:
-                    s = tl.load(ORDER + i)
-                    off = s * ROWS + rows
-                    lmask = rmask
-                if WRITE_NEED:
-                    sflag = tl.maximum(sflag, tl.load(FLAG + off * FL_NCB + pid_c // FL_DIV, mask=rmask, other=0))
-                    if DEFER:
-                        dflag = tl.maximum(dflag, tl.load(DFL + off, mask=rmask, other=0))
-                sR = tl.load(PR + off, mask=lmask, other=NEG)
-                sZ = tl.load(PZ + off, mask=lmask, other=0)
-                sZE = tl.load(PZE + off, mask=lmask, other=0)
-                o2 = off[:, None] * DV + cc[None, :]
-                sNR = tl.load(PNR + o2, mask=lmask[:, None], other=NEG)
-                sN = tl.load(PN + o2, mask=lmask[:, None], other=0)
-                sNE = tl.load(PNE + o2, mask=lmask[:, None], other=0)
-                nR = tl.maximum(R, sR)
-                a1, e1 = _rescale(Z, ZE, nR - R)
-                a2, e2 = _rescale(sZ, sZE, nR - sR)
-                R = nR
-                Z = a1 + a2
-                ZE = e1 + e2
-                nNR = tl.maximum(NR, sNR)
-                b1, f1 = _rescale(N, NE, nNR - NR)
-                b2, f2 = _rescale(sN, sNE, nNR - sNR)
-                NR = nNR
-                N = b1 + b2
-                NE = f1 + f2
-                flag = tl.maximum(flag, ((tl.abs(Z) + ZE) >= (1 << 62)).to(tl.int32))
-                flag = tl.maximum(flag, tl.max(((tl.abs(N) + NE) >= (1 << 62)).to(tl.int32), axis=1))
-            # A sub-split item's split flags live in its own entries, so its combine flag carries them.
-            flag = tl.maximum(flag, tflag)
+        R = tl.full((BLOCK_M,), NEG, tl.int64)
+        Z = tl.zeros((BLOCK_M,), tl.int64)
+        ZE = tl.zeros((BLOCK_M,), tl.int64)
+        NR = tl.full((BLOCK_M, BLOCK_DV), NEG, tl.int64)
+        N = tl.zeros((BLOCK_M, BLOCK_DV), tl.int64)
+        NE = tl.zeros((BLOCK_M, BLOCK_DV), tl.int64)
+        flag = tl.zeros((BLOCK_M,), tl.int32)
+        sflag = tl.zeros((BLOCK_M,), tl.int32)
+        dflag = tl.zeros((BLOCK_M,), tl.int32)
+        tflag = tl.zeros((BLOCK_M,), tl.int32)
+        # Pipelined: the partials of later splits load (cp.async) while this one merges.
+        for i in tl.range(nsp, num_stages=3):
             if RERUN:
-                if t2:
-                    # Merge the lanes into one enclosure (DESIGN D39), the same exact sum of partials.
-                    # A lane is below 2^62 in magnitude plus error, so a four-lane sum could wrap: chk
-                    # adds the quarters, rounded up, and flags the item when the sum could reach 2^62.
-                    gR = tl.max(R, axis=0)
-                    a1, e1 = _rescale(Z, ZE, gR - R)
-                    chk = tl.sum(((tl.abs(a1) + e1) >> 2) + 1, axis=0) >= (1 << 60)
-                    Z = tl.sum(a1, axis=0) + R * 0
-                    ZE = tl.sum(e1, axis=0) + R * 0
-                    R = gR + R * 0
-                    gNR = tl.max(NR, axis=0)                                   # (BLOCK_DV,)
-                    b1, f1 = _rescale(N, NE, gNR[None, :] - NR)
-                    cn = tl.sum(((tl.abs(b1) + f1) >> 2) + 1, axis=0) >= (1 << 60)
-                    N = tl.sum(b1, axis=0)[None, :] + NR * 0
-                    NE = tl.sum(f1, axis=0)[None, :] + NR * 0
-                    NR = gNR[None, :] + NR * 0
-                    fl = tl.maximum(tl.max(flag, axis=0), chk.to(tl.int32))
-                    fl = tl.maximum(fl, tl.max(cn.to(tl.int32), axis=0))
-                    flag = fl + flag * 0
+                # A sub-split item merges its sub-splits in index order: the bits cannot depend on it.
+                s = tl.load(ORDER + tl.minimum(i, NSPLIT - 1), mask=it < 0, other=0)
+                li = i * BLOCK_M + ar                          # each lane's sub-split
+                off = tl.where(t2, T2BASE + li * T2CAP + it, s * ROWS + rows)
+                lmask = (ownv & (li < NS2)) | rowm
+                tflag = tl.maximum(tflag, tl.load(FLAG + off * FL_NCB + pid_c // FL_DIV, mask=lmask & t2v, other=0))
+            else:
+                s = tl.load(ORDER + i)
+                off = s * ROWS + rows
+                lmask = rmask
+            if WRITE_NEED:
+                sflag = tl.maximum(sflag, tl.load(FLAG + off * FL_NCB + pid_c // FL_DIV, mask=rmask, other=0))
+                if DEFER:
+                    dflag = tl.maximum(dflag, tl.load(DFL + off, mask=rmask, other=0))
+            sR = tl.load(PR + off, mask=lmask, other=NEG)
+            sZ = tl.load(PZ + off, mask=lmask, other=0)
+            sZE = tl.load(PZE + off, mask=lmask, other=0)
+            o2 = off[:, None] * DV + cc[None, :]
+            sNR = tl.load(PNR + o2, mask=lmask[:, None], other=NEG)
+            sN = tl.load(PN + o2, mask=lmask[:, None], other=0)
+            sNE = tl.load(PNE + o2, mask=lmask[:, None], other=0)
+            nR = tl.maximum(R, sR)
+            a1, e1 = _rescale(Z, ZE, nR - R)
+            a2, e2 = _rescale(sZ, sZE, nR - sR)
+            R = nR
+            Z = a1 + a2
+            ZE = e1 + e2
+            nNR = tl.maximum(NR, sNR)
+            b1, f1 = _rescale(N, NE, nNR - NR)
+            b2, f2 = _rescale(sN, sNE, nNR - sNR)
+            NR = nNR
+            N = b1 + b2
+            NE = f1 + f2
+            flag = tl.maximum(flag, ((tl.abs(Z) + ZE) >= (1 << 62)).to(tl.int32))
+            flag = tl.maximum(flag, tl.max(((tl.abs(N) + NE) >= (1 << 62)).to(tl.int32), axis=1))
+        # A sub-split item's split flags live in its own entries, so its combine flag carries them.
+        flag = tl.maximum(flag, tflag)
+        if RERUN:
+            if t2:
+                # Merge the lanes into one enclosure (DESIGN D39), the same exact sum of partials.
+                # A lane is below 2^62 in magnitude plus error, so a four-lane sum could wrap: chk
+                # adds the quarters, rounded up, and flags the item when the sum could reach 2^62.
+                gR = tl.max(R, axis=0)
+                a1, e1 = _rescale(Z, ZE, gR - R)
+                chk = tl.sum(((tl.abs(a1) + e1) >> 2) + 1, axis=0) >= (1 << 60)
+                Z = tl.sum(a1, axis=0) + R * 0
+                ZE = tl.sum(e1, axis=0) + R * 0
+                R = gR + R * 0
+                gNR = tl.max(NR, axis=0)                                   # (BLOCK_DV,)
+                b1, f1 = _rescale(N, NE, gNR[None, :] - NR)
+                cn = tl.sum(((tl.abs(b1) + f1) >> 2) + 1, axis=0) >= (1 << 60)
+                N = tl.sum(b1, axis=0)[None, :] + NR * 0
+                NE = tl.sum(f1, axis=0)[None, :] + NR * 0
+                NR = gNR[None, :] + NR * 0
+                fl = tl.maximum(tl.max(flag, axis=0), chk.to(tl.int32))
+                fl = tl.maximum(fl, tl.max(cn.to(tl.int32), axis=0))
+                flag = fl + flag * 0
         has = R > NEG // 2
         chan = NR > NEG // 2
         zunit = R - FZ
@@ -1906,7 +1821,7 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
            maxnreg: int | None = None, timers: bool = False, defer_scores=False, col_fallback: int = 4,
            plane_skip: bool | None = None, tile_skip: bool | None = False, subsplit_cap: int | None = None,
            prefetch: int | None = None, prefetch_dist: int = 2, lean: bool | None = None,
-           fixed_anchor: bool | None = None, anchor_headroom: int = 2, combine_lanes: int | None = None):
+           fixed_anchor: bool | None = None, anchor_headroom: int = 2):
     """Device-level launch with no host transfers and no sync.
 
     Qt (R, d), Kt (n, d), Vt (n, dv) are int16 views of bf16 on the device; KL (R,) is int32.
@@ -1959,10 +1874,6 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
     doubles a lost weight's error bound and the weights that lose bits; 2 (run 1142's 4 left
     rows uncertified that per-tile anchors certify). With fixed anchors and no num_stages or
     maxnreg given, the split kernel runs at pipelining depth 1 (run 1142).
-    combine_lanes (DESIGN D44): tier 1's combine spreads each row's KV splits over this many lanes
-    (a power of two up to 64), which merge at once at the end, instead of merging one split after
-    another. None picks min(8, the split count rounded up to a power of two); 1 is the serial merge.
-    Same bits for a certified output.
     Returns (OUT int32 (R, dv) or
     (G, R, dv), split_flags, combine_flags), all on the device; flags are per flattened row."""
     batched = Qt.dim() == 3
@@ -2147,25 +2058,18 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
     # one output per thread at 4 warps: the merge and the rounding are latency-bound chains, so
     # more programs with shorter per-thread work beat fewer, wider ones (DESIGN D22).
     cbm = 4
-    lanes = min(8, triton.next_power_of_2(nsplit)) if combine_lanes is None else int(combine_lanes)
-    assert 1 <= lanes <= 64 and (lanes & (lanes - 1)) == 0, "combine_lanes must be a power of two <= 64"
 
     def combine(need, rerun, write_need):
-        # Tier 1 with lanes (DESIGN D44): one thread per (row, lane, channel), so the merge is a
-        # chain of about nsplit / lanes steps per thread; 4 // lanes rows per program (at least 1).
-        # Tier 2's combine keeps the serial merge and its own lanes (DESIGN D39).
-        ln = 1 if rerun else lanes
-        bm = cbm if ln == 1 else max(1, cbm // ln)
-        nw = max(4, min(32, bm * ln))
         # Tier 2's combine adds one program per sub-split slot (DESIGN D37) after the row blocks.
-        nrp = triton.cdiv(R, bm)
+        nrp = triton.cdiv(R, cbm)
         _ea_combine_kernel[(nrp + (t2cap if rerun else 0), nccb)](PR_, PZ_, PZE_, PNR_, PN_, PNE_, ORD, nsplit, R, fz,
                                                         fn, OUT, OF, need, FL_, ncb, CNT, WL, DFL, nccb, nrp, ns2,
-                                                        t2cap, t2base, DV=dv, BLOCK_M=bm,
+                                                        t2cap, t2base, DV=dv, BLOCK_M=cbm,
                                                         BLOCK_DV=cbdv,
                                                         P=p, QMIN=qmin, OUT_FP32=(out == "fp32"),
                                                         RERUN=rerun, WRITE_NEED=write_need, FL_DIV=block_dv // cbdv,
-                                                        DEFER=defer, LANES=ln, num_warps=nw)
+                                                        DEFER=defer,
+                                                        num_warps=4)
 
     NEED = torch.empty((R, nccb), dtype=torch.int32, device=dev) if tier2 else None
     combine(NEED if tier2 else z32, False, tier2)
@@ -2186,7 +2090,7 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
               block_m_t2, cbdv, 8, progs, {"num_stages": 2})
         combine(NEED, True, False)
     _LAST_DEBUG.update(timers=TMB, nsplit=nsplit, defer_flags=DFL if defer else None, prefetch=pref, lean=lean_,
-                       fixed_anchor=fa_, pskip=pskip(block_m, False), combine_lanes=lanes)
+                       fixed_anchor=fa_, pskip=pskip(block_m, False))
     t1 = slice(0, t2base)
     _LAST_DEBUG.update(block_m=block_m, block_m_t2=block_m_t2, pack=pack, split_flags=FL, combine_flags=OF,
                        tier2_need=NEED, tier2_cnt=CNT, tier2_wl=WL, PR=PR_[t1].view(nsplit, R),
@@ -2203,7 +2107,7 @@ def attention_triton(q_bits, k_bits, v_bits, alpha, kv_len, out: str = "bf16", s
                      k_slices=None, tc_fallback: bool = True, use_tc_pv: bool = False, sw: int = 5,
                      sv: int = 3, pv_tier2: bool = True, exp2: str = "int", defer_scores=False,
                      col_fallback: int = 4, lean: bool | None = None, fixed_anchor: bool | None = None,
-                     anchor_headroom: int = 2, combine_lanes: int | None = None):
+                     anchor_headroom: int = 2):
     """numpy-level API. q: (R, d), k: (n, d), v: (n, dv) bf16 bits (uint16). Row r attends keys
     [0, kv_len[r]): causal, decode, prefill and chunked prefill all have this shape.
     Returns (out, flags); flagged rows are recomputed exactly when fallback=True."""
@@ -2228,8 +2132,7 @@ def attention_triton(q_bits, k_bits, v_bits, alpha, kv_len, out: str = "bf16", s
                          sq=sq, k_tc=k_tc, tc_fallback=tc_fallback,
                          v_tc=tc_v_slices(v_bits, sv, dev) if use_tc_pv else None, sw=sw, pv_tier2=pv_tier2,
                          exp2=exp2, defer_scores=defer_scores, col_fallback=col_fallback, lean=lean,
-                         fixed_anchor=fixed_anchor, anchor_headroom=anchor_headroom,
-                         combine_lanes=combine_lanes)
+                         fixed_anchor=fixed_anchor, anchor_headroom=anchor_headroom)
     flags = np.maximum(FL.amax(dim=(0, 2)).cpu().numpy(), OF.amax(dim=1).cpu().numpy()).astype(np.uint8)
     o = OUT.cpu().numpy()
     res = (o.astype(np.uint32).view(np.float32) if out == "fp32" else (o & 0xFFFF).astype(np.uint16)).copy()

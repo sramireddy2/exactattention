@@ -2959,9 +2959,51 @@ warps, at most four per SM by registers. `launch(combine_lanes=1)` (bench and pr
 serial result and the exact reference. It covers both P·V paths, 5 and 10 splits, a shuffled merge
 order, and lanes left empty. Every other multi-split test now runs the lane merge too.
 
-**Run 1144** measures the combine kernel with and without lanes, at verify B=1 4K and B=8 16K
-and at decode B=32 4K. The chain estimate says about 7 µs → 3 µs at B=1 4K. That would put it
-at about 0.064 ms, still above the 0.060 bar.
+**Run 1144** measured the combine kernel with and without lanes, at verify B=1 4K and B=8 16K
+and at decode B=32 4K. The chain estimate said about 7 µs → 3 µs at B=1 4K, which would have
+put it at about 0.064 ms, still above the 0.060 bar.
+
+### Run 1144: lanes are slower, reverted
+
+d603424, job 17074273, COMPLETED in 16 min (warm Triton cache). Fixture ALL MATCH, the test
+segment passed, 0 uncertified rows everywhere, and the tier-2 counts were unchanged.
+
+Combine kernel time (profile, µs), lanes (the d603424 default) against `c1` (serial):
+
+| shape | splits | lanes | serial |
+|---|---|---|---|
+| verify B=1 4K | 22 | 9 | 7 |
+| verify B=8 16K | 15 | 50 | 34 |
+| decode B=32 4K | 5 | 23 | 9 |
+
+Whole step (bench, CUDA graph, ms), lanes against serial:
+
+| shape | lanes | serial |
+|---|---|---|
+| verify B=1 1K | 0.041 | 0.039 |
+| verify B=1 4K | 0.070 | 0.068 |
+| verify B=1 16K | 0.228 | 0.225 |
+| verify B=8 1K | 0.135 | 0.105 |
+| verify B=8 4K | 0.446 | 0.418 |
+| verify B=8 16K | 1.399 | 1.382 |
+
+The lane combine is slower on every shape, worst where the rows are many: B=8 1K, and decode
+B=32 4K at 2.5×. The static instruction chain was the wrong model. It predicted a 2.7× shorter
+chain at B=1 4K, and the kernel got 30% slower. What costs the time was not established without a
+GPU profiler. Candidates:
+- 4× the programs (one row each, 8 warps);
+- the cross-lane max and sum, which go through shared memory with barriers;
+- loads of each split's row scalars, now made by every lane.
+
+The code is back to the serial combine (05a68e8's kernels, tests and scripts). The `c1` token and
+`combine_lanes` are gone.
+
+**Run 1144 baseline (serial):** verify B=1 4K is 0.068 ms against FlashInfer's 0.013 (5.4×). The
+5× bar moves between 0.060 and 0.065 ms as FlashInfer measures 0.012 or 0.013 from run to run.
+
+The profiled step is 65 µs: split kernel 53, combine 7, Q copy 2, tier-2 launches 2. Removing the
+Q copy alone gives about 0.066, inside the bar only in a run where FlashInfer measures 0.013.
+Clearing it in every run takes the step to 0.060, and 53 µs of it is the split kernel.
 
 ## Open questions
 
