@@ -20,7 +20,7 @@ triton = pytest.importorskip("triton")
 from exactattn import attention_row, default_alpha  # noqa: E402
 import triton.language as tl  # noqa: E402
 
-from exactattn.triton_kernels import _bitlen, _exp2_weight, _f32_bits, _ratio_round, _rescale, attention_triton  # noqa: E402
+from exactattn.triton_kernels import _bitlen, _exp2_fix, _exp2_weight, _f32_bits, _ratio_round, _rescale, attention_triton  # noqa: E402
 from exactattn.triton_kernels import _decode_bf16, _slice_q  # noqa: E402
 from gen import KINDS, bf16  # noqa: E402
 
@@ -919,6 +919,67 @@ def test_kernel_integer_helpers_match_numpy():
         ref = (q24.astype(np.float64) * np.exp2(qes.astype(np.float64))).astype(np.float32)
     ref = np.where((qs & 1) != 0, -ref, ref)
     assert np.array_equal(Fb, ref.view(np.int32))
+
+
+@triton.jit
+def _exp2_fix_probe(T, VIS, EXP2T, OM, OE, OR, BM: tl.constexpr, BN: tl.constexpr, XCOL: tl.constexpr):
+    r = tl.arange(0, BM)[:, None]
+    nn = tl.arange(0, BN)
+    i = r * BN + nn[None, :]
+    t = tl.load(T + i)
+    vis = tl.load(VIS + i) != 0
+    m, e, rk = _exp2_weight(t, EXP2T)
+    m, e, rk = _exp2_fix(t, m, e, rk, vis, nn, 2.0 ** -26, XCOL)
+    tl.store(OM + i, m)
+    tl.store(OE + i, e)
+    tl.store(OR + i, rk.to(tl.int32))
+
+
+@pytest.mark.parametrize("ncols", [0, 1, 3, 6])
+def test_exp2_fix_columns_same_bits(ncols):
+    """_exp2_fix redoing only the risky key columns (DESIGN D45) gives every visible weight the
+    same M, E and risky bit as redoing the whole tile, with 0, 1, 3 and 6 risky columns (6 is over
+    the cap of 4, so it takes the whole-tile path), a column with two risky rows, a -0.0 score and
+    an invisible risky weight outside the chosen columns."""
+    import torch
+
+    from exactattn.exp2 import exp2_weight_int_np
+    from exactattn.triton_kernels import _exp2_table_dev
+
+    rng = np.random.default_rng(45 + ncols)
+    cand = np.float32(rng.uniform(-40, 0, 1 << 21))
+    pool = cand[exp2_weight_int_np(cand)[2]]
+    assert len(pool) >= 16
+    BM, BN = 16, 64
+    t = np.float32(rng.uniform(-40, 0, (BM, BN)))
+    t[exp2_weight_int_np(t)[2]] = np.float32(-1.5)
+    t[0, 0] = np.float32(-0.0)
+    vis = np.ones((BM, BN), dtype=np.int32)
+    vis[:, 60:] = 0
+    vis[12:, :] = 0
+    cols = rng.choice(60, ncols, replace=False)
+    k = 0
+    for c in cols:
+        t[rng.integers(0, 12), c] = pool[k]
+        k += 1
+    if ncols:
+        t[(rng.integers(0, 12) + 5) % 12, cols[0]] = pool[k]
+        k += 1
+    t[14, 62] = pool[k]
+    dev = torch.device(DEVICE)
+    res = []
+    for xcol in (4, 0):
+        outs = [torch.empty((BM, BN), dtype=dt, device=dev) for dt in (torch.int64, torch.int64, torch.int32)]
+        _exp2_fix_probe[(1,)](torch.from_numpy(t).to(dev), torch.from_numpy(vis).to(dev), _exp2_table_dev(dev),
+                              *outs, BM=BM, BN=BN, XCOL=xcol)
+        res.append([o.cpu().numpy() for o in outs])
+    m_int, e_int, r_int = exp2_weight_int_np(t)
+    v = vis != 0
+    assert int((r_int & v).any(axis=0).sum()) == ncols
+    for a, b in zip(res[0], res[1]):
+        assert np.array_equal(a[v], b[v])
+    # Weights integer exp2 certified are untouched.
+    assert np.array_equal(res[0][0][~r_int], m_int[~r_int]) and np.array_equal(res[0][1][~r_int], e_int[~r_int])
 
 
 @triton.jit

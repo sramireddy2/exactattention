@@ -3005,6 +3005,67 @@ The profiled step is 65 µs: split kernel 53, combine 7, Q copy 2, tier-2 launch
 Q copy alone gives about 0.066, inside the bar only in a run where FlashInfer measures 0.013.
 Clearing it in every run takes the step to 0.060, and 53 µs of it is the split kernel.
 
+## D45. Float64 exp2 by key column
+
+The plan after run 1144 was to rebalance tier 1's KV splits at verify B=1 4K. Its phase clocks
+show the split count is already balanced:
+- 176 programs (8 segments x 22 splits) run in one wave on 188 SMs.
+- 21 of the 22 splits are 3 tiles of 64 keys. 512 tile-programs over 188 SMs need at least 2.7
+  tiles on some SM, so no split count does better than 3.
+
+The spread is in the programs themselves:
+- Programs average 48.1 µs, but the launch spans 63.7 µs (SMs busy 71%).
+- Programs with a fallback tile average 54.8 µs, and those without 46.6.
+- All eight slowest programs (57-64 µs) have float64 exp2 tiles, and the slowest has two.
+- Their weight phase is 17-24 µs against about 9 µs for three tiles without, so each float64 tile
+  costs about 7 µs.
+
+Integer exp2 leaves about 2^-14 of weights risky, so about 1 in 16 tiles of 16 x 64 weights.
+Each such tile redid all 1,024 weights in float64, which runs at 1/64 rate on sm_120, to fix
+about one weight.
+
+`_exp2_fix` now redoes just the key columns that hold a visible risky weight:
+- Columns are taken one at a time, at most `exp2_cols` of them (default 4), as `_col_recompute`
+  does for scores (D30).
+- A column's 16 scores come out of the tile by a masked row sum, which is exact: one nonzero term
+  plus zeros.
+- The column's float64 weights replace only its risky entries.
+- A tile with more columns, or `exp2_cols=0` (bench and profile token `x0`), redoes the whole
+  tile as before.
+
+Each replaced weight is the same float64 result either way, so the same bits. Weights that are
+not visible are never read, so their columns are left alone. Both the lean fixed-anchor loop and
+the integer-exp2 loop of other blocks use it, and so does tier 2.
+
+**Expected:** a column is 16 weights where the tile was 1,024. Triton lays the column out over all
+256 threads, so each float64 instruction still issues for every warp, but each thread does one
+element, not four. So about 1-2 µs per fix instead of about 7. Without the 7 µs per fallback tile,
+the slowest programs drop toward the 50-55 µs of the clean ones. That is about 0.058-0.062 ms at
+B=1 4K, near the bar but not surely under it. The longer shapes and B=8 should gain about 7 µs per
+fallback tile on their slowest program.
+
+**Tests:** `test_exp2_fix_columns_same_bits` builds tiles with 0, 1, 3 and 6 risky columns (6 is
+over the cap, so whole tile). It includes a column with two risky rows, a -0.0 score and an
+invisible risky weight outside the chosen columns. Every visible M, E and risky bit must equal the
+whole-tile result, and weights integer exp2 certified must be unchanged. The full suite passes
+(222 tests).
+
+**Compile (sm_120, offline, against 05a68e8's kernels):**
+
+| config | spill before | spill after |
+|---|---|---|
+| verify default (16 rows, 128/8, depth 1) | 376 B | 480 B |
+| decode 2 rows, 128/8 | 76 B | 96 B |
+| tier 2 | 0 B | 8 B |
+
+All stay at 255 registers. The offline toolchain reports more spill than the GPU build (run 1144
+showed 64 B for the verify default), so only the change is meaningful. The extra spill could cost
+the hot loop something. Run 1145's `x0` configs compile the old whole-tile path (XCOL = 0 removes
+the column loop), so the A/B measures that directly.
+
+**Run 1145** measures verify with and without the column fix (bench `x0`), and profiles B=1 4K
+and B=8 16K both ways.
+
 ## Open questions
 
 - **Q1. Real activations.** How wide must the score, Z and N windows be on real model

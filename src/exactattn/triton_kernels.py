@@ -803,6 +803,40 @@ def _exp2_weight_f64(t, EXP2_MARGIN: tl.constexpr):
     return Mw, Ew, risky
 
 
+@triton.jit
+def _exp2_fix(t, Mw, Ew, risky, vis, nn, EXP2_MARGIN: tl.constexpr, XCOL: tl.constexpr):
+    """Float64 exp2 for the weights integer exp2 left risky (DESIGN D45). A tile whose visible
+    risky weights sit in at most XCOL key columns redoes just those columns, one at a time;
+    one with more (or XCOL = 0) redoes the whole tile. float64 runs at 1/64 rate, so the whole
+    tile cost about 7 µs on sm_120 (run 1144), and a risky weight is about 2^-14 of weights, so
+    nearly always one column. Each replaced weight is the same float64 result either way, so
+    the same bits. Invisible weights are never read, so their columns are left alone."""
+    done = False
+    if XCOL > 0:
+        rc = tl.max((risky & vis).to(tl.int32), axis=0)                    # (N,)
+        nrc = tl.sum(rc, axis=0)
+        if nrc <= XCOL:
+            left = rc
+            for _c in range(0, nrc):
+                j = tl.min(tl.where(left != 0, nn, 2147483647), axis=0)
+                col = nn == j
+                # One nonzero term plus zeros: exact (a -0.0 becomes +0.0; both give w = 1).
+                t_c = tl.sum(tl.where(col[None, :], t, 0.0), axis=1)        # (M,)
+                M2, E2, r2 = _exp2_weight_f64(t_c, EXP2_MARGIN)
+                sel = col[None, :] & risky
+                Mw = tl.where(sel, M2[:, None], Mw)
+                Ew = tl.where(sel, E2[:, None], Ew)
+                risky = tl.where(sel, r2[:, None], risky)
+                left = tl.where(col, 0, left)
+            done = True
+    if not done:
+        Mw2, Ew2, risky2 = _exp2_weight_f64(t, EXP2_MARGIN)
+        Mw = tl.where(risky, Mw2, Mw)
+        Ew = tl.where(risky, Ew2, Ew)
+        risky = risky & risky2
+    return Mw, Ew, risky
+
+
 # ---------------------------------------------------------------------------
 # Kernels
 # ---------------------------------------------------------------------------
@@ -942,7 +976,8 @@ def _split_program(pid_m, pid_s, pid_c, Q, K, V, KVLEN, ROWS, AM, AE,
                    RERUN: tl.constexpr, PACK: tl.constexpr, EXP2T, EXP2_INT: tl.constexpr,
                    WDC: tl.constexpr, FL_DIV: tl.constexpr, TIMERS: tl.constexpr, DEFER: tl.constexpr,
                    COLMAX: tl.constexpr, CDC: tl.constexpr, PSKIP: tl.constexpr, PREF: tl.constexpr,
-                   PD: tl.constexpr, LEAN: tl.constexpr, FA: tl.constexpr, AH: tl.constexpr):
+                   PD: tl.constexpr, LEAN: tl.constexpr, FA: tl.constexpr, AH: tl.constexpr,
+                   XCOL: tl.constexpr):
     # One program's work: row block pid_m (segment-major), KV split pid_s, channel block pid_c.
     # Segments: G independent problems (e.g. sequence x KV head), each with R_SEG query rows
     # attending its own NK_SEG keys. Rows and keys are stored segment after segment, so
@@ -1156,10 +1191,7 @@ def _split_program(pid_m, pid_s, pid_c, Q, K, V, KVLEN, ROWS, AM, AE,
             ovp = vis & ((Eu + 23 > AZ[:, None]) | (Eu + vlsb[None, :] + 24 > AN[:, None]))
             code = tl.max(tl.max((risky & vis).to(tl.int32) * 2 + ovp.to(tl.int32), axis=1), axis=0)
             if code >= 2:
-                Mw2, Ew2, risky2 = _exp2_weight_f64(t, EXP2_MARGIN)
-                Mw = tl.where(risky, Mw2, Mw)
-                Ew = tl.where(risky, Ew2, Ew)
-                risky = risky & risky2
+                Mw, Ew, risky = _exp2_fix(t, Mw, Ew, risky, vis, nn, EXP2_MARGIN, XCOL)
                 if TIMERS:
                     EF += 1
             G = Ew + vlsb[None, :]
@@ -1179,11 +1211,8 @@ def _split_program(pid_m, pid_s, pid_c, Q, K, V, KVLEN, ROWS, AM, AE,
         elif EXP2_INT:
             Mw, Ew, risky = _exp2_weight(t, EXP2T)
             if tl.max(tl.max((risky & vis).to(tl.int32), axis=1), axis=0) > 0:
-                # Rare (about 2^-14 of weights): float64 exp2 for this tile.
-                Mw2, Ew2, risky2 = _exp2_weight_f64(t, EXP2_MARGIN)
-                Mw = tl.where(risky, Mw2, Mw)
-                Ew = tl.where(risky, Ew2, Ew)
-                risky = risky & risky2
+                # Rare (about 2^-14 of weights): float64 exp2 for the risky columns or the tile.
+                Mw, Ew, risky = _exp2_fix(t, Mw, Ew, risky, vis, nn, EXP2_MARGIN, XCOL)
                 if TIMERS:
                     EF += 1
         else:
@@ -1386,7 +1415,7 @@ def _ea_split_kernel(Q, K, V, KVLEN, ROWS, AM, AE,
                      WDC: tl.constexpr, FL_DIV: tl.constexpr, RESET_CNT: tl.constexpr, TIMERS: tl.constexpr,
                      DEFER: tl.constexpr, DEFER_SPLIT: tl.constexpr, COLMAX: tl.constexpr, CDC: tl.constexpr,
                      PSKIP: tl.constexpr, PREF: tl.constexpr, PD: tl.constexpr, LEAN: tl.constexpr,
-                     FA: tl.constexpr, AH: tl.constexpr):
+                     FA: tl.constexpr, AH: tl.constexpr, XCOL: tl.constexpr = 4):
     pid_s = tl.program_id(1)
     if RERUN:
         # Tier 2 (DESIGN D12, D23): the tier-1 combine appended each (row, channel block) pair to
@@ -1413,7 +1442,7 @@ def _ea_split_kernel(Q, K, V, KVLEN, ROWS, AM, AE,
                                VBAD, R_SEG, NK_SEG, NRB, FL_NCB, TM, DFL, tl.where(sub, T2BASE, 0),
                                tl.where(sub, T2CAP, ROWS), tl.where(sub, it, -1), D, DV, BLOCK_M, BLOCK_N, BLOCK_DV, FS, EXP2_MARGIN, USE_TC, SQ, SK,
                                TC_FALLBACK, USE_TC_PV, SW, SV, ANCH, RERUN, PACK, EXP2T, EXP2_INT, WDC, FL_DIV, False,
-                               DEFER, COLMAX, CDC, PSKIP, 0, PD, False, False, 0)
+                               DEFER, COLMAX, CDC, PSKIP, 0, PD, False, False, 0, XCOL)
     else:
         if RESET_CNT:
             # Tier 1 runs first in a step: zero tier 2's work-list count here, not with a fill launch.
@@ -1423,7 +1452,7 @@ def _ea_split_kernel(Q, K, V, KVLEN, ROWS, AM, AE,
                        PNE, FLAG, SPLIT_LEN, FZ, FN, KX, KLSB, KERR, KLOST, NKEYS, VX, VLSB, VLOST, VBAD, R_SEG, NK_SEG, NRB,
                        FL_NCB, TM, DFL, 0, ROWS, -1, D, DV, BLOCK_M, BLOCK_N, BLOCK_DV, FS, EXP2_MARGIN, USE_TC, SQ, SK,
                        TC_FALLBACK, USE_TC_PV, SW, SV, ANCH, RERUN, PACK, EXP2T, EXP2_INT, WDC, FL_DIV, TIMERS, DEFER,
-                       COLMAX, CDC, PSKIP, PREF, PD, LEAN, FA, AH)
+                       COLMAX, CDC, PSKIP, PREF, PD, LEAN, FA, AH, XCOL)
 
 
 @triton.jit
@@ -1821,7 +1850,7 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
            maxnreg: int | None = None, timers: bool = False, defer_scores=False, col_fallback: int = 4,
            plane_skip: bool | None = None, tile_skip: bool | None = False, subsplit_cap: int | None = None,
            prefetch: int | None = None, prefetch_dist: int = 2, lean: bool | None = None,
-           fixed_anchor: bool | None = None, anchor_headroom: int = 2):
+           fixed_anchor: bool | None = None, anchor_headroom: int = 2, exp2_cols: int = 4):
     """Device-level launch with no host transfers and no sync.
 
     Qt (R, d), Kt (n, d), Vt (n, dv) are int16 views of bf16 on the device; KL (R,) is int32.
@@ -1874,6 +1903,8 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
     doubles a lost weight's error bound and the weights that lose bits; 2 (run 1142's 4 left
     rows uncertified that per-tile anchors certify). With fixed anchors and no num_stages or
     maxnreg given, the split kernel runs at pipelining depth 1 (run 1142).
+    exp2_cols (DESIGN D45): a tile whose risky integer-exp2 weights sit in at most this many key
+    columns redoes just those columns in float64; more, or 0, redoes the whole tile. Same bits.
     Returns (OUT int32 (R, dv) or
     (G, R, dv), split_flags, combine_flags), all on the device; flags are per flattened row."""
     batched = Qt.dim() == 3
@@ -2003,7 +2034,7 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
     pref = pref if (use_tc and use_tc_pv and nvidia) else 0
     lean_ = bool((block_m >= 16) if lean is None else lean) and use_tc and use_tc_pv and pack == 1 and exp2 == "int"
     fa_ = bool(lean_ if fixed_anchor is None else fixed_anchor) and lean_
-    assert 0 <= int(anchor_headroom) <= 16
+    assert 0 <= int(anchor_headroom) <= 16 and 0 <= int(exp2_cols) <= 64
     if fa_ and not ns_given and maxnreg is None:
         # With fixed anchors, depth 1 is faster on every verify shape (run 1142, DESIGN D43).
         stages["num_stages"] = 1
@@ -2035,7 +2066,8 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
             RESET_CNT=tier2 and not rerun, TIMERS=bool(timers and not rerun), DEFER=defer,
             DEFER_SPLIT=bool(rerun and defer_split), COLMAX=int(col_fallback), CDC=cdc,
             PSKIP=pskip(bm, rerun), PREF=0 if rerun else pref, PD=max(1, int(prefetch_dist)),
-            LEAN=lean_ and not rerun, FA=fa_ and not rerun, AH=int(anchor_headroom), num_warps=nw,
+            LEAN=lean_ and not rerun, FA=fa_ and not rerun, AH=int(anchor_headroom), XCOL=int(exp2_cols),
+            num_warps=nw,
             **stg)
 
     ck = split(False, block_n, use_tc_pv, vtc, sw, sv, anch, block_m, block_dv, num_warps, 0, stages)
@@ -2107,7 +2139,7 @@ def attention_triton(q_bits, k_bits, v_bits, alpha, kv_len, out: str = "bf16", s
                      k_slices=None, tc_fallback: bool = True, use_tc_pv: bool = False, sw: int = 5,
                      sv: int = 3, pv_tier2: bool = True, exp2: str = "int", defer_scores=False,
                      col_fallback: int = 4, lean: bool | None = None, fixed_anchor: bool | None = None,
-                     anchor_headroom: int = 2):
+                     anchor_headroom: int = 2, exp2_cols: int = 4):
     """numpy-level API. q: (R, d), k: (n, d), v: (n, dv) bf16 bits (uint16). Row r attends keys
     [0, kv_len[r]): causal, decode, prefill and chunked prefill all have this shape.
     Returns (out, flags); flagged rows are recomputed exactly when fallback=True."""
@@ -2132,7 +2164,8 @@ def attention_triton(q_bits, k_bits, v_bits, alpha, kv_len, out: str = "bf16", s
                          sq=sq, k_tc=k_tc, tc_fallback=tc_fallback,
                          v_tc=tc_v_slices(v_bits, sv, dev) if use_tc_pv else None, sw=sw, pv_tier2=pv_tier2,
                          exp2=exp2, defer_scores=defer_scores, col_fallback=col_fallback, lean=lean,
-                         fixed_anchor=fixed_anchor, anchor_headroom=anchor_headroom)
+                         fixed_anchor=fixed_anchor, anchor_headroom=anchor_headroom,
+                         exp2_cols=exp2_cols)
     flags = np.maximum(FL.amax(dim=(0, 2)).cpu().numpy(), OF.amax(dim=1).cpu().numpy()).astype(np.uint8)
     o = OUT.cpu().numpy()
     res = (o.astype(np.uint32).view(np.float32) if out == "fp32" else (o & 0xFFFF).astype(np.uint16)).copy()
