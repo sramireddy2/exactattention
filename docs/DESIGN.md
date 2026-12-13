@@ -2867,6 +2867,48 @@ Goal 2 after run 1142 (best config each, against FlashInfer):
 Without the extra tier-2 item, fixed anchors should put B=1 4K at about 0.068 ms, against a
 0.060 bar. Tier 2's fixed cost is the next lever for the small shapes.
 
+### Run 1143
+
+Commit 975438e, job 17020045, finished in one chain. Every stage passed, the fixture is ALL
+MATCH, and no config left a row uncertified.
+
+Verify T=8 in ms. Tier-2 work items are in brackets and are the same in every config of a shape:
+
+| shape | default (fixed, depth 1, plane skip) | `s2` | `f0` | `s1f0` | run 1142 best |
+|---|---|---|---|---|---|
+| B=1 1K | 0.039 [0] | 0.048 | 0.046 | 0.040 | 0.040 |
+| B=1 4K | 0.068 [0] | 0.084 | 0.082 | 0.076 | 0.074 |
+| B=1 16K | 0.236 [2] | 0.284 | 0.285 | 0.285 | 0.238 |
+| B=8 1K | 0.103 [0] | 0.144 | 0.140 | 0.125 | 0.121 |
+| B=8 4K | 0.436 [3] | 0.492 | 0.492 | 0.514 | 0.434 |
+| B=8 16K | 1.436 [5] | 1.489 | 1.513 | 1.725 | 1.399 |
+
+- Headroom 2 removed the extra tier-2 item. B=1 1K and 4K now send nothing to tier 2, as with
+  per-tile anchors. B=1 4K went from 0.089 to 0.068 ms, the estimate above.
+- The default is the fastest config, or within run-to-run spread of it, on every verify shape.
+  B=8 16K measured 1.436 ms here and 1.399 in run 1142; with L2 prefetch off (`p0`) it measured
+  1.390 in this run.
+- Anchors move more often at headroom 2: in 208 of 512 tiles at B=1 4K, 365 of 2048 at B=1
+  16K, 837 of 4096 at B=8 4K and 2208 of 16384 at B=8 16K. The move is cheap. At B=1 16K the
+  mean program takes 156 µs without a fallback, against 197 µs with per-tile anchors at depth 1.
+- Decode is unchanged: 0.337, 0.649, 0.708 and 2.448 ms on the goal-1 shapes (1.79×, 1.81×,
+  1.97×, 1.74×).
+
+Goal 2 after run 1143 (default config, against FlashInfer in the same run):
+- B=1 4K: 0.068 ms, 5.7×. The bar is 0.060.
+- B=1 16K: 0.236, 10.3×.
+- B=8 4K: 0.436, 12.8×.
+- B=8 16K: 1.436, 4.0×, met.
+
+B=1 4K is 8 µs over the bar. Its profile: the split kernel takes 54 µs and the combine kernel
+another 7 µs, launched separately. The SMs are busy 71% of the split kernel's span. Each program
+runs 2.9 tiles of about 16 µs, and tiles with a fallback run up to 27 µs. Folding the combine
+into the split kernel (the last program of a row combines) would save about the 8 µs needed.
+
+The other two shapes are far from the bar. B=8 4K is bound by DRAM reads of the exact cache
+(D41). At B=1 16K the 2048 tiles at about 16 µs each fill 176 SMs for about 190 µs, so tier 1
+alone is at 9×. Meeting 5× there needs a tile about twice as cheap, not a tuning step.
+
 ## Open questions
 
 - **Q1. Real activations.** How wide must the score, Z and N windows be on real model

@@ -101,31 +101,28 @@ time divided by FlashInfer's.
    goal covers every verify shape with n ≥ 4K, L2-resident ones included. Verify is the step
    speculative decoding adds, and its gap is largest on the small shapes.
 
-Status as of run 1142 (DESIGN D43). Decode is at the default. Verify is at run 1142's `s1ps`
-(pipelining depth 1 with plane skipping), the 16-row default since D43. Ratios are from the
-rounded times shown:
+Status as of run 1143 (DESIGN D43), all at the defaults. Verify's 16-row default is fixed
+anchors at pipelining depth 1 with plane skipping. Ratios are from the rounded times shown:
 
 | goal | shape | FlashInfer (ms) | exact (ms) | ratio | met |
 |---|---|---|---|---|---|
-| 1 | decode B=1, 64K | 0.187 | 0.337 | 1.80× | yes |
-| 1 | decode B=8, 16K | 0.359 | 0.647 | 1.80× | yes |
-| 1 | decode B=32, 4K | 0.359 | 0.706 | 1.97× | yes |
-| 1 | decode B=32, 16K | 1.405 | 2.447 | 1.74× | yes |
-| 2 | verify B=1, 4K | 0.012 | 0.089 | 7.4× | no |
-| 2 | verify B=1, 16K | 0.021 | 0.238 | 11.3× | no |
-| 2 | verify B=8, 4K | 0.033 | 0.434 | 13.2× | no |
-| 2 | verify B=8, 16K | 0.363 | 1.399 | 3.9× | yes |
+| 1 | decode B=1, 64K | 0.188 | 0.337 | 1.79× | yes |
+| 1 | decode B=8, 16K | 0.359 | 0.649 | 1.81× | yes |
+| 1 | decode B=32, 4K | 0.359 | 0.708 | 1.97× | yes |
+| 1 | decode B=32, 16K | 1.406 | 2.448 | 1.74× | yes |
+| 2 | verify B=1, 4K | 0.012 | 0.068 | 5.7× | no |
+| 2 | verify B=1, 16K | 0.023 | 0.236 | 10.3× | no |
+| 2 | verify B=8, 4K | 0.034 | 0.436 | 12.8× | no |
+| 2 | verify B=8, 16K | 0.363 | 1.436 | 4.0× | yes |
 
 Goal 1 is met on all four shapes at the default (128-channel, 8-warp tiles; `launch` picks the KV
-split count). The margin at B=32 4K is 1.5%, inside the run-to-run spread: the same decode kernel
-measured 0.689–0.706 ms across configs in this run.
+split count). The margin at B=32 4K is about 1.5%, inside the run-to-run spread.
 
-Goal 2 is met on one of four shapes. Fixed anchors (DESIGN D43) made tier 1 11–14% faster on the
-long verify shapes. Their 4 bits of headroom also left one row at B=1 4K for tier 2, which costs
-a fixed 25–35 µs. The headroom is now 2 bits, which certifies the same rows as before offline.
-Without fixed anchors B=1 4K was 0.074 ms (6.2×). At verify B=8 4K the exact cache (about 925
-bytes per key and head, 242 MB) no longer fits in L2, so reading it from DRAM alone takes about as
-long as the 5× bar allows (DESIGN D41).
+Goal 2 is met on one of four shapes. Fixed anchors (DESIGN D43) made verify 5–17% faster than the
+old default. B=1 4K is 8 µs over the bar; the separate combine kernel costs about that much.
+At verify B=8 4K the exact cache (about 925 bytes per key and head, 242 MB) no longer fits in L2,
+so reading it from DRAM alone takes about as long as the 5× bar allows (DESIGN D41). At B=1 16K
+tier 1 alone runs at about 9×, so meeting the bar there needs a tile about twice as cheap.
 
 ## Roadmap
 
