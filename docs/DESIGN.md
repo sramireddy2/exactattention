@@ -3066,6 +3066,56 @@ the column loop), so the A/B measures that directly.
 **Run 1145** measures verify with and without the column fix (bench `x0`), and profiles B=1 4K
 and B=8 16K both ways.
 
+### Run 1145: verify B=1 4K at 0.060 ms; decode keeps whole tiles
+
+836cdca, job 17111496 and its chained job 17114961 (50 + 38 min). Fixture ALL MATCH, the test
+segment passed, and 0 uncertified rows everywhere.
+
+Verify (bench, CUDA graph, ms), column fix against `x0` (whole tile):
+
+| shape | FlashInfer | columns | whole tile |
+|---|---|---|---|
+| B=1 1K | 0.009 | 0.035 | 0.039 |
+| B=1 4K | 0.013 | 0.060 | 0.068 |
+| B=1 16K | 0.021 | 0.213 | 0.239 |
+| B=8 1K | 0.017 | 0.102 | 0.107 |
+| B=8 4K | 0.034 | 0.415 | 0.435 |
+| B=8 16K | 0.364 | 1.410 | 1.390 |
+
+**B=1 4K profile, columns against whole tile:**
+- Split kernel: 54 → 46 µs.
+- Launch span: 64.5 → 58.6 µs.
+- SMs busy: 71% → 81%.
+- Programs with a fallback: 56.0 → 54.6 µs.
+- Programs without one: 47.5 → 49.9 µs, 5% slower, likely the extra spill.
+
+The span fell more than the fallback programs did, because the very slowest (two float64 tiles)
+lost the most.
+
+At B=8 16K (17 tiles per program) the two effects cancel: the span is 1,510 µs both ways. Programs
+without a fallback slow by 2.8% and those with one barely change. Tier 2 gained on every shape
+(its rerun split, same run): B=8 16K 103 → 91 µs. Against run 1144's tier 2, B=1 16K 54 → 41 and
+B=8 4K 42 → 27.
+
+Decode lost 12-20% with the column loop:
+
+| decode shape | columns | whole tile |
+|---|---|---|
+| B=1 64K | 0.401 | 0.335 |
+| B=8 16K | 0.760 | 0.650 |
+| B=32 4K | 0.796 | 0.708 |
+| B=32 16K | 2.784 | 2.448 |
+
+Whole tile matches run 1143. So `exp2_cols=None` now picks 4 (columns) for 16-row blocks and 0
+(whole tile) for smaller ones. That gives decode the run 1143 kernel and verify the run 1145
+column kernel (XCOL is a constexpr, so 0 compiles the column loop away).
+
+**Goal 2 after run 1145:**
+- B=1 4K: 0.060 against FlashInfer's 0.013 (bench ratio 4.8×) is under 5× in this run. In a run
+  where FlashInfer measures 0.012 it is at the bar, so the margin is thin.
+- B=8 16K stays met (3.9×).
+- B=1 16K (10.1×) and B=8 4K (12.2×) are unchanged in kind.
+
 ## Open questions
 
 - **Q1. Real activations.** How wide must the score, Z and N windows be on real model

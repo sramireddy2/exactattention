@@ -101,28 +101,30 @@ time divided by FlashInfer's.
    goal covers every verify shape with n ≥ 4K, L2-resident ones included. Verify is the step
    speculative decoding adds, and its gap is largest on the small shapes.
 
-Status as of run 1143 (DESIGN D43), all at the defaults. Verify's 16-row default is fixed
-anchors at pipelining depth 1 with plane skipping. Ratios are from the rounded times shown:
+Status as of run 1145 (DESIGN D45), all at the defaults. Verify's 16-row default is fixed
+anchors at pipelining depth 1 with plane skipping, and float64 exp2 by key column. Ratios are from the rounded times shown:
 
 | goal | shape | FlashInfer (ms) | exact (ms) | ratio | met |
 |---|---|---|---|---|---|
-| 1 | decode B=1, 64K | 0.188 | 0.337 | 1.79× | yes |
-| 1 | decode B=8, 16K | 0.359 | 0.649 | 1.81× | yes |
+| 1 | decode B=1, 64K | 0.187 | 0.335 | 1.79× | yes |
+| 1 | decode B=8, 16K | 0.359 | 0.650 | 1.81× | yes |
 | 1 | decode B=32, 4K | 0.359 | 0.708 | 1.97× | yes |
-| 1 | decode B=32, 16K | 1.406 | 2.448 | 1.74× | yes |
-| 2 | verify B=1, 4K | 0.012 | 0.068 | 5.7× | no |
-| 2 | verify B=1, 16K | 0.023 | 0.236 | 10.3× | no |
-| 2 | verify B=8, 4K | 0.034 | 0.436 | 12.8× | no |
-| 2 | verify B=8, 16K | 0.363 | 1.436 | 4.0× | yes |
+| 1 | decode B=32, 16K | 1.408 | 2.448 | 1.74× | yes |
+| 2 | verify B=1, 4K | 0.013 | 0.060 | 4.6× | yes |
+| 2 | verify B=1, 16K | 0.021 | 0.213 | 10.1× | no |
+| 2 | verify B=8, 4K | 0.034 | 0.415 | 12.2× | no |
+| 2 | verify B=8, 16K | 0.364 | 1.410 | 3.9× | yes |
 
 Goal 1 is met on all four shapes at the default (128-channel, 8-warp tiles; `launch` picks the KV
 split count). The margin at B=32 4K is about 1.5%, inside the run-to-run spread.
 
-Goal 2 is met on one of four shapes. Fixed anchors (DESIGN D43) made verify 5–17% faster than the
-old default. B=1 4K is 3–8 µs over the bar, depending on how fast FlashInfer measures in that
-run (0.012 or 0.013 ms). Of its 65 µs step, the split kernel takes 53, the combine 7 and a Q copy
-2. Merging each row's splits in parallel lanes made the combine slower on every shape, so it was
-reverted (DESIGN D44, run 1144).
+Goal 2 is met on two of four shapes. Fixed anchors (DESIGN D43) made verify 5–17% faster than the
+old default. At B=1 4K the slowest split programs were the ones with a tile that needed float64
+exp2. That tile redid all 1,024 weights at 1/64 rate to fix about one. Redoing just that key
+column (DESIGN D45) took B=1 4K from 0.068 to 0.060 ms. That is under the bar in run 1145, where
+FlashInfer measured 0.013, and at the bar in runs where it measures 0.012, so the margin is thin.
+Decode keeps the whole-tile fallback, which is 12–20% faster there. Merging each row's splits in
+parallel lanes made the combine slower on every shape, so it was reverted (DESIGN D44, run 1144).
 At verify B=8 4K the exact cache (about 925 bytes per key and head, 242 MB) no longer fits in L2,
 so reading it from DRAM alone takes about as long as the 5× bar allows (DESIGN D41). At B=1 16K
 tier 1 alone runs at about 9×, so meeting the bar there needs a tile about twice as cheap.

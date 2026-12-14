@@ -74,7 +74,8 @@ PAGE = 16
 # A "p0" suffix turns tier 1's L2 prefetch off, "pm" keeps only its per-key words, "pn" leaves out
 # the program-start hints, "p3" forces them all (D38, D39), and "pd1"/"pd3" use distance 1 or 3.
 # An "x0" suffix redoes a whole tile in float64 exp2 when integer exp2 leaves a weight risky,
-# as before DESIGN D45 (launch(exp2_cols=0)); the default redoes just the risky key columns.
+# as before DESIGN D45 (launch(exp2_cols=0)); the default redoes just the risky key columns in
+# 16-row blocks (verify) and whole tiles in decode blocks (run 1145).
 # The last configs are A/Bs, and cross-checks that none of these choices can change bits.
 CONFIGS = {"int64": [(32, 4, None, "int", 16, 4, None), (32, 4, None, "f64", 16, 4, None)],
            "tc": [(32, 4, None, "int", 16, 4, None), (64, 8, None, "int", 16, 4, None),
@@ -220,7 +221,7 @@ class Case:
         lean = None                                                         # DESIGN D41 A/B
         pskip = None                                                        # DESIGN D42 A/B
         fixa = None                                                         # DESIGN D43 A/B
-        xcol = 4                                                            # DESIGN D45 A/B
+        xcol = None                                                         # DESIGN D45 A/B
         if isinstance(regs, str) and regs.endswith("x0"):
             xcol, regs = 0, regs[:-2] or None
         if isinstance(regs, str) and regs.endswith("f0"):

@@ -1850,7 +1850,7 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
            maxnreg: int | None = None, timers: bool = False, defer_scores=False, col_fallback: int = 4,
            plane_skip: bool | None = None, tile_skip: bool | None = False, subsplit_cap: int | None = None,
            prefetch: int | None = None, prefetch_dist: int = 2, lean: bool | None = None,
-           fixed_anchor: bool | None = None, anchor_headroom: int = 2, exp2_cols: int = 4):
+           fixed_anchor: bool | None = None, anchor_headroom: int = 2, exp2_cols: int | None = None):
     """Device-level launch with no host transfers and no sync.
 
     Qt (R, d), Kt (n, d), Vt (n, dv) are int16 views of bf16 on the device; KL (R,) is int32.
@@ -1905,6 +1905,8 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
     maxnreg given, the split kernel runs at pipelining depth 1 (run 1142).
     exp2_cols (DESIGN D45): a tile whose risky integer-exp2 weights sit in at most this many key
     columns redoes just those columns in float64; more, or 0, redoes the whole tile. Same bits.
+    None picks 4 for 16-row blocks (verify) and 0 for smaller ones: decode was 12-20% slower with
+    the column loop in run 1145, and verify B=1 4K 12% faster (0.068 -> 0.060 ms).
     Returns (OUT int32 (R, dv) or
     (G, R, dv), split_flags, combine_flags), all on the device; flags are per flattened row."""
     batched = Qt.dim() == 3
@@ -2034,7 +2036,8 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
     pref = pref if (use_tc and use_tc_pv and nvidia) else 0
     lean_ = bool((block_m >= 16) if lean is None else lean) and use_tc and use_tc_pv and pack == 1 and exp2 == "int"
     fa_ = bool(lean_ if fixed_anchor is None else fixed_anchor) and lean_
-    assert 0 <= int(anchor_headroom) <= 16 and 0 <= int(exp2_cols) <= 64
+    xcol = (4 if block_m >= 16 else 0) if exp2_cols is None else int(exp2_cols)
+    assert 0 <= int(anchor_headroom) <= 16 and 0 <= xcol <= 64
     if fa_ and not ns_given and maxnreg is None:
         # With fixed anchors, depth 1 is faster on every verify shape (run 1142, DESIGN D43).
         stages["num_stages"] = 1
@@ -2066,7 +2069,7 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
             RESET_CNT=tier2 and not rerun, TIMERS=bool(timers and not rerun), DEFER=defer,
             DEFER_SPLIT=bool(rerun and defer_split), COLMAX=int(col_fallback), CDC=cdc,
             PSKIP=pskip(bm, rerun), PREF=0 if rerun else pref, PD=max(1, int(prefetch_dist)),
-            LEAN=lean_ and not rerun, FA=fa_ and not rerun, AH=int(anchor_headroom), XCOL=int(exp2_cols),
+            LEAN=lean_ and not rerun, FA=fa_ and not rerun, AH=int(anchor_headroom), XCOL=xcol,
             num_warps=nw,
             **stg)
 
@@ -2139,7 +2142,7 @@ def attention_triton(q_bits, k_bits, v_bits, alpha, kv_len, out: str = "bf16", s
                      k_slices=None, tc_fallback: bool = True, use_tc_pv: bool = False, sw: int = 5,
                      sv: int = 3, pv_tier2: bool = True, exp2: str = "int", defer_scores=False,
                      col_fallback: int = 4, lean: bool | None = None, fixed_anchor: bool | None = None,
-                     anchor_headroom: int = 2, exp2_cols: int = 4):
+                     anchor_headroom: int = 2, exp2_cols: int | None = None):
     """numpy-level API. q: (R, d), k: (n, d), v: (n, dv) bf16 bits (uint16). Row r attends keys
     [0, kv_len[r]): causal, decode, prefill and chunked prefill all have this shape.
     Returns (out, flags); flagged rows are recomputed exactly when fallback=True."""
