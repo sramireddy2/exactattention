@@ -3116,6 +3116,26 @@ column kernel (XCOL is a constexpr, so 0 compiles the column loop away).
 - B=8 16K stays met (3.9×).
 - B=1 16K (10.1×) and B=8 4K (12.2×) are unchanged in kind.
 
+### Run 1146: the defaults confirmed
+
+2ff3fbc, job 17128330 (48 min). Fixture ALL MATCH, the test segment passed, and 0 uncertified rows
+everywhere.
+
+| shape | FlashInfer | exact | run 1145 |
+|---|---|---|---|
+| decode B=1 64K | 0.187 | 0.336 | 0.335 (whole tile) |
+| decode B=8 16K | 0.359 | 0.635 | 0.650 |
+| decode B=32 4K | 0.359 | 0.691 | 0.708 |
+| decode B=32 16K | 1.407 | 2.447 | 2.448 |
+| verify B=1 4K | 0.013 | 0.060 (x0 0.068) | 0.060 |
+| verify B=1 16K | 0.021 | 0.202 (x0 0.229) | 0.213 |
+| verify B=8 4K | 0.035 | 0.400 (x0 0.418) | 0.415 |
+| verify B=8 16K | 0.363 | 1.356 (x0 1.380) | 1.410 |
+
+Decode is back to the whole-tile times, and verify repeats run 1145's column gain: B=1 4K 0.060
+against FlashInfer's 0.013 (4.6×). Goal 2 stays met on B=1 4K and B=8 16K. This time the column fix
+also wins at B=8 16K (1.356 against x0's 1.380).
+
 ## D46. Column steps without a nested branch
 
 Run 1145 found programs without a float64 tile 5% slower with D45's column fix (47.5 → 49.9 µs at
@@ -3171,6 +3191,9 @@ Decode uses XCOL = 0 (D45), whose code is unchanged.
 **Tests:** `test_exp2_fix_columns_same_bits` now runs with and without the rescue. Up to 4 columns,
 every visible M, E and risky bit equals the whole-tile result. At 6 columns, the 4 lowest match it
 and the other two keep integer exp2's M and E and stay risky, unless the rescue redoes the tile.
+
+**Run 1147** (2fd7891, job 17164641) measures D46 at the defaults against `x0`, and profiles B=1 4K
+and B=8 16K both ways.
 
 ## Open questions
 
