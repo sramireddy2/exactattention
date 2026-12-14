@@ -3116,6 +3116,62 @@ column kernel (XCOL is a constexpr, so 0 compiles the column loop away).
 - B=8 16K stays met (3.9×).
 - B=1 16K (10.1×) and B=8 4K (12.2×) are unchanged in kind.
 
+## D46. Column steps without a nested branch
+
+Run 1145 found programs without a float64 tile 5% slower with D45's column fix (47.5 → 49.9 µs at
+verify B=1 4K), which ate most of B=1 4K's margin under 5×. That cost runs on every tile, not just
+the rare ones, so it came from how the column code compiled, not from running it.
+
+Offline SASS of the verify default (16 rows, 128/8, depth 1), against `x0`:
+- `_fa_weights` grew from 210 to 395 instructions in the key loop.
+- Spill loads and stores in the loop went from 36 to 53, and spill from 376 to 480 B.
+- One more layout conversion ran on every tile (the `risky` tile, before the `code` reduction).
+
+The TTGIR shows why `_fa_weights` doubled. The anchor-raise branch (`code != 0`) yielded 10 values
+instead of 7: the same anchor `AN` three times, as separate SSA values. `_fa_weights` then
+computed `base` and its shift chain (`_floor_shift`) once for each copy, and the key loop carried
+all three.
+
+Bisecting found the trigger to be the nested branch, not the column work:
+- Unrolling the column loop (`static_range` with an `if` per column): no change (386).
+- Picking columns from the 2D tile, without the axis-0 reduction: no change (381).
+- A stub, `if nr <= XCOL: done = True` around the whole-tile path, with no column work: the
+  duplicates were still there (379).
+- Trip-count loops instead of `if`s crash the compiler (an i1 tile in shared memory).
+
+So `_exp2_fix` now runs XCOL straight-line steps:
+- Each step picks the lowest key column that still holds a visible risky weight, by one scalar
+  min over the tile.
+- It redoes that column in float64 as before.
+- A step with no column left matches nothing and changes nothing.
+- There is no whole-tile fallback inside tier 1. A tile with more than XCOL such columns keeps the
+  rest risky, so their rows go to tier 2 like any weight float64 cannot certify. With 2^-14 risky
+  weights, 5 or more risky columns in a 16 x 64 tile is about 7e-9 of tiles.
+- Tier 2 (`RESCUE`, its constexpr RERUN) still redoes the whole tile when columns are left. It has
+  no fixed anchors, so the nested branch does not matter there.
+
+Every replaced weight is the same float64 result as before, so the output bits do not change. The
+only difference is which uncertifiable case a row reaches tier 2 by.
+
+The cost moved to the rare branch: 4 steps run in every float64 tile, where D45 ran about 1. A step
+is two tile reductions, one 16-element float64 exp2 and three selects, so it should be well under a
+microsecond against the 7 µs whole tile.
+
+**Compile (sm_120, offline):**
+
+| config | x0 | D45 | D46 |
+|---|---|---|---|
+| verify default: spill | 376 B | 480 B | 372 B |
+| verify default: `_fa_weights` instructions in the key loop | 210 | 395 | 212 |
+| verify default: spill ops in the key loop | 36 | 53 | 38 |
+| tier 2: spill | 0 B | 8 B | 0 B |
+
+Decode uses XCOL = 0 (D45), whose code is unchanged.
+
+**Tests:** `test_exp2_fix_columns_same_bits` now runs with and without the rescue. Up to 4 columns,
+every visible M, E and risky bit equals the whole-tile result. At 6 columns, the 4 lowest match it
+and the other two keep integer exp2's M and E and stay risky, unless the rescue redoes the tile.
+
 ## Open questions
 
 - **Q1. Real activations.** How wide must the score, Z and N windows be on real model

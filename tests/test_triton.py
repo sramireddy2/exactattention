@@ -922,25 +922,29 @@ def test_kernel_integer_helpers_match_numpy():
 
 
 @triton.jit
-def _exp2_fix_probe(T, VIS, EXP2T, OM, OE, OR, BM: tl.constexpr, BN: tl.constexpr, XCOL: tl.constexpr):
+def _exp2_fix_probe(T, VIS, EXP2T, OM, OE, OR, BM: tl.constexpr, BN: tl.constexpr, XCOL: tl.constexpr,
+                    RESCUE: tl.constexpr):
     r = tl.arange(0, BM)[:, None]
     nn = tl.arange(0, BN)
     i = r * BN + nn[None, :]
     t = tl.load(T + i)
     vis = tl.load(VIS + i) != 0
     m, e, rk = _exp2_weight(t, EXP2T)
-    m, e, rk = _exp2_fix(t, m, e, rk, vis, nn, 2.0 ** -26, XCOL)
+    m, e, rk = _exp2_fix(t, m, e, rk, vis, nn, 2.0 ** -26, XCOL, RESCUE)
     tl.store(OM + i, m)
     tl.store(OE + i, e)
     tl.store(OR + i, rk.to(tl.int32))
 
 
+@pytest.mark.parametrize("rescue", [False, True])
 @pytest.mark.parametrize("ncols", [0, 1, 3, 6])
-def test_exp2_fix_columns_same_bits(ncols):
-    """_exp2_fix redoing only the risky key columns (DESIGN D45) gives every visible weight the
-    same M, E and risky bit as redoing the whole tile, with 0, 1, 3 and 6 risky columns (6 is over
-    the cap of 4, so it takes the whole-tile path), a column with two risky rows, a -0.0 score and
-    an invisible risky weight outside the chosen columns."""
+def test_exp2_fix_columns_same_bits(ncols, rescue):
+    """_exp2_fix redoing only the risky key columns (DESIGN D45, D46) gives every visible weight the
+    same M, E and risky bit as redoing the whole tile, with 0, 1, 3 and 6 risky columns, a column
+    with two risky rows, a -0.0 score and an invisible risky weight outside the chosen columns. 6 is
+    over the cap of 4: the 4 lowest columns are redone and the other two keep integer exp2's
+    weights, still marked risky (their rows go to tier 2), unless rescue (tier 2) redoes the whole
+    tile."""
     import torch
 
     from exactattn.exp2 import exp2_weight_int_np
@@ -971,13 +975,20 @@ def test_exp2_fix_columns_same_bits(ncols):
     for xcol in (4, 0):
         outs = [torch.empty((BM, BN), dtype=dt, device=dev) for dt in (torch.int64, torch.int64, torch.int32)]
         _exp2_fix_probe[(1,)](torch.from_numpy(t).to(dev), torch.from_numpy(vis).to(dev), _exp2_table_dev(dev),
-                              *outs, BM=BM, BN=BN, XCOL=xcol)
+                              *outs, BM=BM, BN=BN, XCOL=xcol, RESCUE=rescue)
         res.append([o.cpu().numpy() for o in outs])
     m_int, e_int, r_int = exp2_weight_int_np(t)
     v = vis != 0
     assert int((r_int & v).any(axis=0).sum()) == ncols
+    rcols = np.flatnonzero((r_int & v).any(axis=0))
+    keep = np.zeros((BM, BN), dtype=bool)
+    keep[:, rcols[4:]] = not rescue              # columns past the cap: left risky
+    left = keep & v & r_int
     for a, b in zip(res[0], res[1]):
-        assert np.array_equal(a[v], b[v])
+        assert np.array_equal(a[v & ~left], b[v & ~left])
+    assert int(left.any(axis=0).sum()) == (0 if rescue else max(0, ncols - 4))
+    assert np.array_equal(res[0][0][left], m_int[left]) and np.array_equal(res[0][1][left], e_int[left])
+    assert (res[0][2][left] != 0).all()
     # Weights integer exp2 certified are untouched.
     assert np.array_equal(res[0][0][~r_int], m_int[~r_int]) and np.array_equal(res[0][1][~r_int], e_int[~r_int])
 

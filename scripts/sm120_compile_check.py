@@ -105,6 +105,7 @@ def kernel_config(over):
     # L2 prefetch of the tiles ahead (DESIGN D38), as launch picks it on NVIDIA.
     cfg.setdefault("PREF", 3 if (cfg["USE_TC"] and cfg["USE_TC_PV"] and not cfg["RERUN"] and cfg["BLOCK_M"] < 16) else 0)
     cfg.setdefault("PD", 2)
+    cfg.setdefault("XCOL", 4 if cfg["BLOCK_M"] >= 16 else 0)   # as launch picks it (D45)
     cfg["FL_DIV"] = 1
     return cfg, nw, ns
 

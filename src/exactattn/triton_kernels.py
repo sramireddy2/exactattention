@@ -804,32 +804,39 @@ def _exp2_weight_f64(t, EXP2_MARGIN: tl.constexpr):
 
 
 @triton.jit
-def _exp2_fix(t, Mw, Ew, risky, vis, nn, EXP2_MARGIN: tl.constexpr, XCOL: tl.constexpr):
-    """Float64 exp2 for the weights integer exp2 left risky (DESIGN D45). A tile whose visible
-    risky weights sit in at most XCOL key columns redoes just those columns, one at a time;
-    one with more (or XCOL = 0) redoes the whole tile. float64 runs at 1/64 rate, so the whole
-    tile cost about 7 µs on sm_120 (run 1144), and a risky weight is about 2^-14 of weights, so
-    nearly always one column. Each replaced weight is the same float64 result either way, so
-    the same bits. Invisible weights are never read, so their columns are left alone."""
-    done = False
+def _exp2_fix(t, Mw, Ew, risky, vis, nn, EXP2_MARGIN: tl.constexpr, XCOL: tl.constexpr,
+              RESCUE: tl.constexpr):
+    """Float64 exp2 for the weights integer exp2 left risky (DESIGN D45, D46). With XCOL > 0, XCOL
+    unrolled steps each redo the lowest key column still holding a visible risky weight (a step
+    with none left changes nothing); XCOL = 0 redoes the whole tile. float64 runs at 1/64 rate, so
+    the whole tile cost about 7 µs on sm_120 (run 1144), and a risky weight is about 2^-14 of
+    weights, so nearly always one column. Each replaced weight is the same float64 result either
+    way, so the same bits. A tile with more than XCOL such columns (about 7e-9 of tiles for XCOL
+    = 4) keeps the rest risky, and their rows go to tier 2 like any risky weight's; tier 2 itself
+    (RESCUE) redoes the whole tile then instead. Tier 1 runs straight-line steps, not a column loop
+    with a whole-tile fallback: that nested branch made Triton carry the anchors through the key
+    loop as three copies and redo _fa_weights' shifts for each (D46). Invisible weights are never
+    read, so their columns are left alone."""
     if XCOL > 0:
-        rc = tl.max((risky & vis).to(tl.int32), axis=0)                    # (N,)
-        nrc = tl.sum(rc, axis=0)
-        if nrc <= XCOL:
-            left = rc
-            for _c in range(0, nrc):
-                j = tl.min(tl.where(left != 0, nn, 2147483647), axis=0)
-                col = nn == j
-                # One nonzero term plus zeros: exact (a -0.0 becomes +0.0; both give w = 1).
-                t_c = tl.sum(tl.where(col[None, :], t, 0.0), axis=1)        # (M,)
-                M2, E2, r2 = _exp2_weight_f64(t_c, EXP2_MARGIN)
-                sel = col[None, :] & risky
-                Mw = tl.where(sel, M2[:, None], Mw)
-                Ew = tl.where(sel, E2[:, None], Ew)
-                risky = tl.where(sel, r2[:, None], risky)
-                left = tl.where(col, 0, left)
-            done = True
-    if not done:
+        left = risky & vis
+        for _c in tl.static_range(XCOL):
+            j = tl.min(tl.min(tl.where(left, nn[None, :], 2147483647), axis=1), axis=0)
+            col = nn[None, :] == j
+            # One nonzero term plus zeros: exact (a -0.0 becomes +0.0; both give w = 1).
+            t_c = tl.sum(tl.where(col, t, 0.0), axis=1)                     # (M,)
+            M2, E2, r2 = _exp2_weight_f64(t_c, EXP2_MARGIN)
+            sel = col & risky
+            Mw = tl.where(sel, M2[:, None], Mw)
+            Ew = tl.where(sel, E2[:, None], Ew)
+            risky = tl.where(sel, r2[:, None], risky)
+            left = left & ~col
+        if RESCUE:
+            if tl.max(tl.max(left.to(tl.int32), axis=1), axis=0) > 0:
+                Mw2, Ew2, risky2 = _exp2_weight_f64(t, EXP2_MARGIN)
+                Mw = tl.where(risky, Mw2, Mw)
+                Ew = tl.where(risky, Ew2, Ew)
+                risky = risky & risky2
+    else:
         Mw2, Ew2, risky2 = _exp2_weight_f64(t, EXP2_MARGIN)
         Mw = tl.where(risky, Mw2, Mw)
         Ew = tl.where(risky, Ew2, Ew)
@@ -1191,7 +1198,7 @@ def _split_program(pid_m, pid_s, pid_c, Q, K, V, KVLEN, ROWS, AM, AE,
             ovp = vis & ((Eu + 23 > AZ[:, None]) | (Eu + vlsb[None, :] + 24 > AN[:, None]))
             code = tl.max(tl.max((risky & vis).to(tl.int32) * 2 + ovp.to(tl.int32), axis=1), axis=0)
             if code >= 2:
-                Mw, Ew, risky = _exp2_fix(t, Mw, Ew, risky, vis, nn, EXP2_MARGIN, XCOL)
+                Mw, Ew, risky = _exp2_fix(t, Mw, Ew, risky, vis, nn, EXP2_MARGIN, XCOL, RERUN)
                 if TIMERS:
                     EF += 1
             G = Ew + vlsb[None, :]
@@ -1212,7 +1219,7 @@ def _split_program(pid_m, pid_s, pid_c, Q, K, V, KVLEN, ROWS, AM, AE,
             Mw, Ew, risky = _exp2_weight(t, EXP2T)
             if tl.max(tl.max((risky & vis).to(tl.int32), axis=1), axis=0) > 0:
                 # Rare (about 2^-14 of weights): float64 exp2 for the risky columns or the tile.
-                Mw, Ew, risky = _exp2_fix(t, Mw, Ew, risky, vis, nn, EXP2_MARGIN, XCOL)
+                Mw, Ew, risky = _exp2_fix(t, Mw, Ew, risky, vis, nn, EXP2_MARGIN, XCOL, RERUN)
                 if TIMERS:
                     EF += 1
         else:
@@ -1903,10 +1910,11 @@ def launch(Qt, Kt, Vt, KL, maxlen: int, alpha, *, out: str = "bf16", splits: int
     doubles a lost weight's error bound and the weights that lose bits; 2 (run 1142's 4 left
     rows uncertified that per-tile anchors certify). With fixed anchors and no num_stages or
     maxnreg given, the split kernel runs at pipelining depth 1 (run 1142).
-    exp2_cols (DESIGN D45): a tile whose risky integer-exp2 weights sit in at most this many key
-    columns redoes just those columns in float64; more, or 0, redoes the whole tile. Same bits.
-    None picks 4 for 16-row blocks (verify) and 0 for smaller ones: decode was 12-20% slower with
-    the column loop in run 1145, and verify B=1 4K 12% faster (0.068 -> 0.060 ms).
+    exp2_cols (DESIGN D45, D46): a tile with risky integer-exp2 weights redoes up to this many of
+    their key columns in float64 (any further columns stay risky and go to tier 2); 0 redoes the
+    whole tile. Same bits. None picks 4 for 16-row blocks (verify) and 0 for smaller ones: decode
+    was 12-20% slower with D45's column loop in run 1145, and verify B=1 4K 12% faster (0.068 ->
+    0.060 ms).
     Returns (OUT int32 (R, dv) or
     (G, R, dv), split_flags, combine_flags), all on the device; flags are per flattened row."""
     batched = Qt.dim() == 3
