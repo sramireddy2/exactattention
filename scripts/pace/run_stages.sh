@@ -28,8 +28,39 @@ MAX_TIMEOUTS="${EA_MAX_TIMEOUTS:-2}"
 OUT="$REPO/results/pace/run-$RUN"
 mkdir -p "$OUT"
 cd "$REPO"
-source "${EA_VENV:-$HOME/scratch/exactattn-venv}/bin/activate"
-START=$(date +%s)
+START=$(date +%s)                         # the budget counts a venv rebuild too
+# Scratch purge: PACE deletes scratch files 38+ days old, listing them in ~/SCRATCH.TO.BE.DELETED
+# about a week ahead. A half-deleted venv fails in confusing ways, so when the venv is on that
+# list or no longer imports, rebuild it from requirements-lock.txt under a new dated name (the
+# purge deletes the listed paths, so the old name cannot be reused) and record it in .ea_venv.
+# EA_VENV, if set, is used as is.
+PTR="$HOME/scratch/.ea_venv"
+VENV="${EA_VENV:-$( [ -s "$PTR" ] && cat "$PTR" || echo "$HOME/scratch/exactattn-venv")}"
+venv_ok() {
+  ! grep -qF "$(readlink -f "$1" 2>/dev/null || echo "$1")/" "$HOME/SCRATCH.TO.BE.DELETED" 2>/dev/null &&
+    "$1/bin/python" -c "import torch, triton, flashinfer, numpy, pytest, hypothesis" >/dev/null 2>&1
+}
+FAILED="$HOME/scratch/.ea_venv.failed"    # after a failed rebuild, retry at most every 6 h
+if [ -z "${EA_VENV:-}" ] && ! venv_ok "$VENV" && [ -z "$(find "$FAILED" -mmin -360 2>/dev/null)" ]; then
+  (
+    flock 9
+    VENV="$( [ -s "$PTR" ] && cat "$PTR" || echo "$HOME/scratch/exactattn-venv")"
+    if ! venv_ok "$VENV"; then          # another job may have rebuilt it while we waited
+      NEW="$HOME/scratch/exactattn-venv-$(date +%Y%m%d-%H%M)"
+      echo "rebuilding venv: $VENV -> $NEW" | tee -a "$OUT/venv_rebuild.log"
+      if EA_VENV="$NEW" bash scripts/pace/setup.sh >> "$OUT/venv_rebuild.log" 2>&1 && venv_ok "$NEW"; then
+        echo "$NEW" > "$PTR"
+        rm -f "$FAILED"
+      else
+        touch "$FAILED"
+        rm -rf "$NEW"                    # only the half-built venv this job just made
+        echo "venv rebuild FAILED (see $OUT/venv_rebuild.log); trying the old venv" | tee -a "$OUT/venv_rebuild.log"
+      fi
+    fi
+  ) 9>"$HOME/scratch/.ea_venv.lock"
+  VENV="$( [ -s "$PTR" ] && cat "$PTR" || echo "$VENV")"
+fi
+source "$VENV/bin/activate"
 FIX="python scripts/fixture.py check"
 PYT="python -m pytest -q -p no:cacheprovider"
 PART=""     # sbatch -p for successors; a plan may pin one

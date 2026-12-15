@@ -26,6 +26,21 @@ git clone https://github.com/sramireddy2/exactattention.git ~/scratch/exactatten
 cd ~/scratch/exactattention && bash scripts/pace/setup.sh
 ```
 
+`setup.sh` installs the exact package versions in `requirements-lock.txt` (torch 2.15.0, Triton
+3.9.0, FlashInfer 0.7.4 and the pip nvcc), so a rebuilt venv measures the same stack.
+
+Scratch deletes files that are 38 or more days old. PACE lists them in `~/SCRATCH.TO.BE.DELETED`
+about a week before it deletes them. When the venv is on that list or no longer imports,
+`run_stages.sh` rebuilds it at the start of the job:
+- The new venv goes under a new dated name, `~/scratch/exactattn-venv-YYYYMMDD-HHMM`, and its path
+  is recorded in `~/scratch/.ea_venv`.
+- A failed rebuild is logged to `venv_rebuild.log` in the run's results, and the job uses the old
+  venv. Rebuilds are retried at most every 6 hours.
+- Setting `EA_VENV` turns all of this off.
+
+Code is in git, so the scratch checkout can always be cloned again. Fetch `results/pace/run-*`
+before they age out.
+
 ## Start a run
 
 ```bash
