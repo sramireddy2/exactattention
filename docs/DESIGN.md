@@ -3195,6 +3195,46 @@ and the other two keep integer exp2's M and E and stay risky, unless the rescue 
 **Run 1147** (2fd7891, job 17164641) measures D46 at the defaults against `x0`, and profiles B=1 4K
 and B=8 16K both ways.
 
+### Run 1147: clean tiles fixed, float64 tiles slower
+
+Same node as run 1146 (atl1-1-03-020-2-0). All stages passed, the fixture matched, and nothing was
+uncertified. D46 did what the compile said on clean tiles, but its float64 tiles cost more than
+D45's, so verify got slower:
+
+| verify T=8 | D45 (run 1146) | D46 (run 1147) | `x0` (run 1147) | tier-2 pairs |
+|---|---|---|---|---|
+| B=1 4K | 0.060 | 0.072 | 0.068 | 0 |
+| B=1 16K | 0.202 | 0.235 | 0.239 | 2 |
+| B=8 4K | 0.400 | 0.435 | 0.437 | 3 |
+| B=8 16K | 1.356 | 1.459 | 1.389 | 5 |
+
+The B=1 4K profile (TIMERS build, program means in µs):
+
+| | D45 (run 1146) | D46 (run 1147) | `x0` (run 1147) |
+|---|---|---|---|
+| programs without a float64 tile (144) | 49.7 | 47.7 | 47.8 |
+| programs with one (32) | 54.1 | 57.8 | 56.3 |
+| longest tile | 24.2 | 29.7 | 27.7 |
+| launch span | 57.6 | 69.1 | 64.8 |
+
+- Clean programs are back to `x0`'s cost, as the compile predicted.
+- A float64 tile now costs more than redoing the whole tile. The slowest programs, which set the
+  launch span, are the ones with such a tile.
+- The decode shapes use XCOL = 0 and did not change (B=32 4K measured 0.707 against 0.691, inside
+  the run-to-run spread; still under 2×).
+
+The estimate above, well under a microsecond per step, was wrong. The likely reason (not yet
+checked in SASS) is the row vector's layout. A 16-element row vector reduced from the tile is
+replicated in every thread that holds part of the row, so each thread runs its own float64 exp2.
+With 256 threads and 1,024 weights, one step would then cost about a quarter of the whole-tile
+float64 work, and four steps about one whole tile, plus the barriers of eight cross-warp
+reductions. D45 stopped after the risky columns, usually one.
+
+At HEAD, verify B=1 4K is 5.4× FlashInfer, so goal 2 is met on one shape of four until this is
+fixed. The fix needs both D46's clean tiles and D45's early stop. A loop whose trip count is the
+number of risky columns (at most XCOL) stops early and adds no nested `if`. It crashed the compiler
+before because the loop carried the `risky` mask as i1, so it would carry it as int8.
+
 ## Open questions
 
 - **Q1. Real activations.** How wide must the score, Z and N windows be on real model

@@ -124,8 +124,10 @@ old default. At B=1 4K the slowest split programs were the ones with a tile that
 exp2. That tile redid all 1,024 weights at 1/64 rate to fix about one. Redoing just that key
 column (DESIGN D45) took B=1 4K from 0.068 to 0.060 ms, again 0.060 in run 1146. That is under
 the bar where FlashInfer measures 0.013 (runs 1145 and 1146), and at the bar where it measures
-0.012, so the margin is thin. The column fix also slowed every other tile by about 5%; DESIGN D46
-removes that (offline compile; run 1147 measures it).
+0.012, so the margin is thin. The column fix also slowed every other tile by about 5%. DESIGN D46
+removed that, but its float64 tiles cost more than D45's, so run 1147 measured verify B=1 4K at
+0.072 ms (5.4×) at the current commit. The table above is commit 2ff3fbc's kernel; a fix that keeps
+both gains is next.
 Decode keeps the whole-tile fallback, which is 12–20% faster there. Merging each row's splits in
 parallel lanes made the combine slower on every shape, so it was reverted (DESIGN D44, run 1144).
 At verify B=8 4K the exact cache (about 925 bytes per key and head, 242 MB) no longer fits in L2,
