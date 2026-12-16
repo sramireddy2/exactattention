@@ -3235,6 +3235,54 @@ fixed. The fix needs both D46's clean tiles and D45's early stop. A loop whose t
 number of risky columns (at most XCOL) stops early and adds no nested `if`. It crashed the compiler
 before because the loop carried the `risky` mask as i1, so it would carry it as int8.
 
+## D47. The first column in the branch, the rest beside it
+
+Run 1147 needs a float64 tile to cost what D45's did (one column step, usually) while clean tiles
+keep D46's code. Three ways were tried offline (sm_120, verify default):
+
+- **A loop over the risky columns, masks as int8.** Still crashes. The loop makes Triton's layout
+  pass move the score tile and the windowed path's `unc` mask (i1) into the dot-operand layout,
+  through shared memory, and outside the branch: on every tile. The int8 masks were not the
+  problem. D45's loop compiled only because its nested `if` stopped that propagation, which is
+  what multiplied the anchors (D46).
+- **All columns in one gathered block.** The lowest XCOL risky columns go into one (M, XCOL)
+  block by a 3D select and sum, float64 exp2 runs once, and a second 3D sum scatters the results
+  back. Spill rose from 372 to 772 B, and spill ops on the per-tile path from 38 to 114. The
+  float64 code was also larger than the whole tile's (857 SASS against 238): the block's layout,
+  taken from the 3D parent, gives each thread more elements, not fewer.
+- **Two sibling branches (kept).** Inside the existing `code >= 2` branch, one column step for the
+  lowest risky column, and the count of risky columns. Beside it, at the same level, a second
+  branch taken only when there are 2 or more: XCOL - 1 straight-line steps, each for the lowest
+  column above the last one done. About 3% of float64 tiles have 2 or more: a tile holds
+  1,024 × 2^-14 = 1/16 risky weights on average, and half that is about 3%. Tier 2 adds a third
+  sibling, the whole tile when more than XCOL columns are risky.
+
+No branch is nested in another, and there is no loop. A step picks the lowest column above the
+last one done (`j0`), so a column whose weight float64 cannot certify either is not picked again.
+Columns past XCOL stay risky and go to tier 2, as in D46. Each replaced weight is the same float64
+result as before, so the output bits do not change.
+
+**Compile (sm_120, offline):**
+
+| verify default | `x0` | D46 | D47 |
+|---|---|---|---|
+| spill | 376 B | 372 B | 368 B |
+| `_fa_weights` instructions in the key loop | 210 | 212 | 210 |
+| SASS per warp on a clean tile's path | 5105 | not split out | 5132 |
+| spill ops on that path | 36 | 38 | 40 |
+| tier 2: spill | 0 B | 0 B | 0 B |
+
+Every config in `scripts/sm120_compile_check.py` compiles. Decode (XCOL = 0) takes the whole-tile
+path in the first branch and has no second one, as before. The non-anchor path (no `FA`) keeps
+D46's XCOL unconditional steps, since it has no anchors for a nested branch to multiply.
+
+**Tests:** `test_exp2_fix_columns_same_bits` runs the same sequence as the kernel (first column,
+then the rest when there are 2 or more, then tier 2's rescue). The 8 cases pass, and so does the
+full suite on the CPU interpreter.
+
+The float64 branches compile to blocks outside the key loop, so the static count does not price
+them. Run 1148 measures that.
+
 ## Open questions
 
 - **Q1. Real activations.** How wide must the score, Z and N windows be on real model

@@ -20,7 +20,7 @@ triton = pytest.importorskip("triton")
 from exactattn import attention_row, default_alpha  # noqa: E402
 import triton.language as tl  # noqa: E402
 
-from exactattn.triton_kernels import _bitlen, _exp2_fix, _exp2_weight, _f32_bits, _ratio_round, _rescale, attention_triton  # noqa: E402
+from exactattn.triton_kernels import _bitlen, _exp2_cols, _exp2_fix, _exp2_weight, _f32_bits, _ratio_round, _rescale, attention_triton  # noqa: E402
 from exactattn.triton_kernels import _decode_bf16, _slice_q  # noqa: E402
 from gen import KINDS, bf16  # noqa: E402
 
@@ -930,7 +930,18 @@ def _exp2_fix_probe(T, VIS, EXP2T, OM, OE, OR, BM: tl.constexpr, BN: tl.constexp
     t = tl.load(T + i)
     vis = tl.load(VIS + i) != 0
     m, e, rk = _exp2_weight(t, EXP2T)
-    m, e, rk = _exp2_fix(t, m, e, rk, vis, nn, 2.0 ** -26, XCOL, RESCUE)
+    # The fixed-anchor path's sequence (DESIGN D47): first column, the rest, tier 2's rescue.
+    if XCOL > 0:
+        nrc = tl.sum(tl.max((rk & vis).to(tl.int32), axis=0), axis=0)
+        m, e, rk, jl = _exp2_cols(t, m, e, rk, vis, nn, -1, 2.0 ** -26, 1)
+        if XCOL > 1:
+            if nrc > 1:
+                m, e, rk, jl = _exp2_cols(t, m, e, rk, vis, nn, jl, 2.0 ** -26, XCOL - 1)
+        if RESCUE:
+            if nrc > XCOL:
+                m, e, rk = _exp2_fix(t, m, e, rk, 2.0 ** -26)
+    else:
+        m, e, rk = _exp2_fix(t, m, e, rk, 2.0 ** -26)
     tl.store(OM + i, m)
     tl.store(OE + i, e)
     tl.store(OR + i, rk.to(tl.int32))
@@ -939,7 +950,7 @@ def _exp2_fix_probe(T, VIS, EXP2T, OM, OE, OR, BM: tl.constexpr, BN: tl.constexp
 @pytest.mark.parametrize("rescue", [False, True])
 @pytest.mark.parametrize("ncols", [0, 1, 3, 6])
 def test_exp2_fix_columns_same_bits(ncols, rescue):
-    """_exp2_fix redoing only the risky key columns (DESIGN D45, D46) gives every visible weight the
+    """Float64 exp2 for only the risky key columns (DESIGN D45, D46, D47) gives every visible weight the
     same M, E and risky bit as redoing the whole tile, with 0, 1, 3 and 6 risky columns, a column
     with two risky rows, a -0.0 score and an invisible risky weight outside the chosen columns. 6 is
     over the cap of 4: the 4 lowest columns are redone and the other two keep integer exp2's

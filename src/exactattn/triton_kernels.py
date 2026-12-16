@@ -804,44 +804,40 @@ def _exp2_weight_f64(t, EXP2_MARGIN: tl.constexpr):
 
 
 @triton.jit
-def _exp2_fix(t, Mw, Ew, risky, vis, nn, EXP2_MARGIN: tl.constexpr, XCOL: tl.constexpr,
-              RESCUE: tl.constexpr):
-    """Float64 exp2 for the weights integer exp2 left risky (DESIGN D45, D46). With XCOL > 0, XCOL
-    unrolled steps each redo the lowest key column still holding a visible risky weight (a step
-    with none left changes nothing); XCOL = 0 redoes the whole tile. float64 runs at 1/64 rate, so
-    the whole tile cost about 7 µs on sm_120 (run 1144), and a risky weight is about 2^-14 of
-    weights, so nearly always one column. Each replaced weight is the same float64 result either
-    way, so the same bits. A tile with more than XCOL such columns (about 7e-9 of tiles for XCOL
-    = 4) keeps the rest risky, and their rows go to tier 2 like any risky weight's; tier 2 itself
-    (RESCUE) redoes the whole tile then instead. Tier 1 runs straight-line steps, not a column loop
-    with a whole-tile fallback: that nested branch made Triton carry the anchors through the key
-    loop as three copies and redo _fa_weights' shifts for each (D46). Invisible weights are never
-    read, so their columns are left alone."""
-    if XCOL > 0:
-        left = risky & vis
-        for _c in tl.static_range(XCOL):
-            j = tl.min(tl.min(tl.where(left, nn[None, :], 2147483647), axis=1), axis=0)
-            col = nn[None, :] == j
-            # One nonzero term plus zeros: exact (a -0.0 becomes +0.0; both give w = 1).
-            t_c = tl.sum(tl.where(col, t, 0.0), axis=1)                     # (M,)
-            M2, E2, r2 = _exp2_weight_f64(t_c, EXP2_MARGIN)
-            sel = col & risky
-            Mw = tl.where(sel, M2[:, None], Mw)
-            Ew = tl.where(sel, E2[:, None], Ew)
-            risky = tl.where(sel, r2[:, None], risky)
-            left = left & ~col
-        if RESCUE:
-            if tl.max(tl.max(left.to(tl.int32), axis=1), axis=0) > 0:
-                Mw2, Ew2, risky2 = _exp2_weight_f64(t, EXP2_MARGIN)
-                Mw = tl.where(risky, Mw2, Mw)
-                Ew = tl.where(risky, Ew2, Ew)
-                risky = risky & risky2
-    else:
-        Mw2, Ew2, risky2 = _exp2_weight_f64(t, EXP2_MARGIN)
-        Mw = tl.where(risky, Mw2, Mw)
-        Ew = tl.where(risky, Ew2, Ew)
-        risky = risky & risky2
+def _exp2_fix(t, Mw, Ew, risky, EXP2_MARGIN: tl.constexpr):
+    """Float64 exp2 for every weight integer exp2 left risky in the tile (XCOL = 0, and tier 2's
+    rescue). float64 runs at 1/64 rate, so this cost about 7 µs per tile on sm_120 (run 1144)."""
+    Mw2, Ew2, risky2 = _exp2_weight_f64(t, EXP2_MARGIN)
+    Mw = tl.where(risky, Mw2, Mw)
+    Ew = tl.where(risky, Ew2, Ew)
+    risky = risky & risky2
     return Mw, Ew, risky
+
+
+@triton.jit
+def _exp2_cols(t, Mw, Ew, risky, vis, nn, j0, EXP2_MARGIN: tl.constexpr, NSTEP: tl.constexpr):
+    """Float64 exp2 by key column (DESIGN D45, D47): NSTEP straight-line steps, each redoing the
+    lowest key column above the last one done (j0 at the start) that holds a visible risky weight.
+    A step with no such column left changes nothing. Returns the last column done. Each replaced
+    weight is the float64 result the whole tile would give it, so the same bits. A step costs each
+    thread one float64 exp2 whatever M is (a row vector is replicated across the threads holding
+    the row), about a quarter of the whole tile, so the caller runs one step for the tile's first
+    column and more only in a second branch for tiles that have more (D47). Invisible weights are
+    never read, so their columns are left alone."""
+    jl = j0
+    for _c in tl.static_range(NSTEP):
+        j = tl.min(tl.min(tl.where(risky & vis & (nn[None, :] > jl), nn[None, :], 2147483647),
+                          axis=1), axis=0)
+        col = nn[None, :] == j
+        # One nonzero term plus zeros: exact (a -0.0 becomes +0.0; both give w = 1).
+        t_c = tl.sum(tl.where(col, t, 0.0), axis=1)                         # (M,)
+        M2, E2, r2 = _exp2_weight_f64(t_c, EXP2_MARGIN)
+        sel = col & risky
+        Mw = tl.where(sel, M2[:, None], Mw)
+        Ew = tl.where(sel, E2[:, None], Ew)
+        risky = tl.where(sel, r2[:, None], risky)
+        jl = tl.minimum(j, 2147483646)
+    return Mw, Ew, risky, jl
 
 
 # ---------------------------------------------------------------------------
@@ -1197,10 +1193,27 @@ def _split_program(pid_m, pid_s, pid_c, Q, K, V, KVLEN, ROWS, AM, AE,
             Eu = Ew + risky.to(tl.int64)
             ovp = vis & ((Eu + 23 > AZ[:, None]) | (Eu + vlsb[None, :] + 24 > AN[:, None]))
             code = tl.max(tl.max((risky & vis).to(tl.int32) * 2 + ovp.to(tl.int32), axis=1), axis=0)
+            # Float64 exp2 (D45, D47): the first risky column here, any others (about 3% of these
+            # tiles) in a second branch beside it. A branch nested in this one made Triton carry
+            # the anchors as three copies (D46), and a column loop moves an i1 tile through shared
+            # memory on every tile, which crashes the compiler.
+            nrc = 0
+            jl = -1
             if code >= 2:
-                Mw, Ew, risky = _exp2_fix(t, Mw, Ew, risky, vis, nn, EXP2_MARGIN, XCOL, RERUN)
+                if XCOL > 0:
+                    nrc = tl.sum(tl.max((risky & vis).to(tl.int32), axis=0), axis=0)
+                    Mw, Ew, risky, jl = _exp2_cols(t, Mw, Ew, risky, vis, nn, jl, EXP2_MARGIN, 1)
+                else:
+                    Mw, Ew, risky = _exp2_fix(t, Mw, Ew, risky, EXP2_MARGIN)
                 if TIMERS:
                     EF += 1
+            if XCOL > 1:
+                if nrc > 1:
+                    Mw, Ew, risky, jl = _exp2_cols(t, Mw, Ew, risky, vis, nn, jl, EXP2_MARGIN, XCOL - 1)
+            if RERUN and XCOL > 0:
+                if nrc > XCOL:
+                    # Tier 2 leaves nothing a whole tile can certify (columns past XCOL, ~7e-9).
+                    Mw, Ew, risky = _exp2_fix(t, Mw, Ew, risky, EXP2_MARGIN)
             G = Ew + vlsb[None, :]
             if code != 0:
                 # Raise an anchor to AH bits above the row's largest weight where one is exceeded,
@@ -1219,7 +1232,14 @@ def _split_program(pid_m, pid_s, pid_c, Q, K, V, KVLEN, ROWS, AM, AE,
             Mw, Ew, risky = _exp2_weight(t, EXP2T)
             if tl.max(tl.max((risky & vis).to(tl.int32), axis=1), axis=0) > 0:
                 # Rare (about 2^-14 of weights): float64 exp2 for the risky columns or the tile.
-                Mw, Ew, risky = _exp2_fix(t, Mw, Ew, risky, vis, nn, EXP2_MARGIN, XCOL, RERUN)
+                # Without fixed anchors there is no anchor carry for a nested branch to multiply.
+                if XCOL > 0:
+                    Mw, Ew, risky, _jl = _exp2_cols(t, Mw, Ew, risky, vis, nn, -1, EXP2_MARGIN, XCOL)
+                    if RERUN:
+                        if tl.max(tl.max((risky & vis).to(tl.int32), axis=1), axis=0) > 0:
+                            Mw, Ew, risky = _exp2_fix(t, Mw, Ew, risky, EXP2_MARGIN)
+                else:
+                    Mw, Ew, risky = _exp2_fix(t, Mw, Ew, risky, EXP2_MARGIN)
                 if TIMERS:
                     EF += 1
         else:
