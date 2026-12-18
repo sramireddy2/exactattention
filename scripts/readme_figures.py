@@ -1,4 +1,4 @@
-"""Draw the README's speed chart as two static SVGs (light and dark), with no dependencies.
+"""Draw the README's speed chart and two diagrams as static SVGs (light and dark), no dependencies.
 
     python scripts/readme_figures.py
 
@@ -115,13 +115,96 @@ def svg(theme):
             f'<rect width="{W}" height="{H}" rx="12" fill="{c["surface"]}"/>'
             + "".join(title + grid + heads + out) + "</svg>\n")
 
+# Diagrams. Box colors by role: blue input, green tensor cores, purple exact integer, orange rare.
+ROLE = {"input": "#257de0", "tc": "#76b900", "int": "#6a4ce2", "rare": "#f47230", "check": "#f2a600",
+        "good": "#0aac23", "bad": "#ec4647", "std": "#9c9c9c"}
+
+
+def box(c, bx, by, w, h, role, lines, dashed=False):
+    """A tinted, outlined box with centered lines; the first line is bold."""
+    col = ROLE[role]
+    dash = ' stroke-dasharray="5 4"' if dashed else ""
+    out = [f'<rect x="{bx}" y="{by}" width="{w}" height="{h}" rx="9" fill="{col}" fill-opacity="0.16" '
+           f'stroke="{col}" stroke-width="2"{dash}/>']
+    ty = by + h / 2 - (len(lines) - 1) * 9 + 4.5
+    for i, t in enumerate(lines):
+        out.append(f'<text x="{bx + w / 2}" y="{ty + 18 * i:.1f}" text-anchor="middle" font-size="13" '
+                   f'font-weight="{700 if i == 0 else 400}" fill="{c["ink"]}" {FONT}>{t}</text>')
+    return "".join(out)
+
+
+def panel(c, bx, by, w, h, title):
+    return (f'<rect x="{bx}" y="{by}" width="{w}" height="{h}" rx="12" fill="none" stroke="{c["axis"]}" '
+            f'stroke-width="1.5"/><text x="{bx + 16}" y="{by + 25}" font-size="14" font-weight="700" '
+            f'fill="{c["ink"]}" {FONT}>{title}</text>')
+
+
+def arrow(c, d, dashed=False, label=None, at=None, anchor="middle"):
+    dash = ' stroke-dasharray="5 4"' if dashed else ""
+    s = f'<path d="{d}" fill="none" stroke="{c["ink2"]}" stroke-width="1.8"{dash} marker-end="url(#a)"/>'
+    if label:
+        s += (f'<text x="{at[0]}" y="{at[1]}" text-anchor="{anchor}" font-size="12" fill="{c["ink2"]}" '
+              f'{FONT}>{label}</text>')
+    return s
+
+
+def frame(c, h, label, parts):
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{h}" viewBox="0 0 {W} {h}" '
+            f'role="img" aria-label="{label}"><defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" '
+            f'markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="{c["ink2"]}"/>'
+            f'</marker></defs><rect width="{W}" height="{h}" rx="12" fill="{c["surface"]}"/>'
+            + "".join(parts) + "</svg>\n")
+
+
+def problem(theme):
+    c = THEMES[theme]
+    return frame(c, 340, "Standard attention gives different bits per reduction order; ExactAttention gives one", [
+        box(c, 20, 135, 170, 70, "input", ["Same query", "same keys and values"]),
+        panel(c, 250, 16, 550, 180, "Standard attention"),
+        box(c, 280, 54, 200, 54, "std", ["1 KV split", "sequential merge"]),
+        box(c, 280, 126, 200, 54, "std", ["8 KV splits", "tree merge"]),
+        box(c, 560, 54, 215, 54, "bad", ["output bits A"]),
+        box(c, 560, 126, 215, 54, "bad", ["output bits B ≠ A"]),
+        panel(c, 250, 212, 550, 112, "ExactAttention"),
+        box(c, 280, 250, 200, 58, "int", ["Any split or batch", "any draft tree or GPU"]),
+        box(c, 560, 250, 215, 58, "good", ["One answer", "the exact result, rounded once"]),
+        arrow(c, "M190,155 C235,155 235,81 278,81"), arrow(c, "M190,170 C230,170 240,153 278,153"),
+        arrow(c, "M190,185 C235,185 235,279 278,279"),
+        arrow(c, "M480,81 H558"), arrow(c, "M480,153 H558"), arrow(c, "M480,279 H558"),
+    ])
+
+
+def kernel(theme):
+    c = THEMES[theme]
+    return frame(c, 500, "The kernel: tensor-core scores, integer weights, tensor-core P·V, then certify and combine", [
+        panel(c, 16, 16, 788, 222, "① Tier 1: one fused Triton kernel per KV split"),
+        box(c, 36, 54, 150, 74, "input", ["Query + KV cache", "int8 digit planes"]),
+        box(c, 232, 54, 150, 74, "tc", ["Scores", "int8 tensor cores", "exact int32 sums"]),
+        box(c, 432, 54, 150, 74, "int", ["Weights 2^t", "integer exp2", "proven bound"]),
+        box(c, 634, 54, 150, 74, "tc", ["P·V", "int8 tensor cores", "anchored per split"]),
+        arrow(c, "M186,91 H230"), arrow(c, "M382,91 H430"), arrow(c, "M582,91 H632"),
+        box(c, 322, 170, 170, 52, "rare", ["Windowed recompute", "of that key column"], True),
+        box(c, 524, 170, 170, 52, "rare", ["float64 exp2", "where too close to call"], True),
+        arrow(c, "M345,128 V168", True, "rare", (337, 153), "end"), arrow(c, "M470,170 V130", True),
+        arrow(c, "M547,128 V168", True, "≈ 2⁻¹⁴", (539, 153), "end"), arrow(c, "M672,170 V130", True),
+        arrow(c, "M410,238 V266"),
+        panel(c, 16, 268, 788, 216, "② Certify and combine"),
+        box(c, 36, 306, 190, 64, "check", ["Certified?", "bounds decide the rounding"]),
+        box(c, 346, 306, 170, 64, "int", ["Combine splits", "one final rounding"]),
+        box(c, 614, 306, 170, 64, "good", ["bf16 output", "= the exact spec"]),
+        arrow(c, "M226,338 H344", False, "yes: almost all", (285, 330)), arrow(c, "M516,338 H612"),
+        box(c, 346, 414, 170, 54, "rare", ["Tier 2", "int64 recompute on GPU"], True),
+        arrow(c, "M131,370 V441 H344", True, "no: a few pairs", (237, 433)), arrow(c, "M431,414 V372", True),
+    ])
+
 
 def main():
     d = os.path.join(os.path.dirname(__file__), "..", "docs", "img")
     os.makedirs(d, exist_ok=True)
-    for theme in THEMES:
-        with open(os.path.join(d, f"speed-{theme}.svg"), "w", encoding="utf-8", newline="\n") as f:
-            f.write(svg(theme))
+    for name, draw in (("speed", svg), ("problem", problem), ("kernel", kernel)):
+        for theme in THEMES:
+            with open(os.path.join(d, f"{name}-{theme}.svg"), "w", encoding="utf-8", newline="\n") as f:
+                f.write(draw(theme))
 
 
 if __name__ == "__main__":

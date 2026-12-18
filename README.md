@@ -37,29 +37,12 @@ Change any of them and the output bits change. Today's engines get reproducibili
 the reduction order**, which has to be re-engineered for every kernel shape and breaks as soon as
 a draft tree, a new page size or a new GPU appears.
 
-```mermaid
-flowchart LR
-    SRC["Same query<br/>same keys and values"]:::input
-    subgraph STD ["Standard attention"]
-        direction TB
-        A["1 KV split<br/>sequential merge"]:::std --> OA["output bits A"]:::bad
-        B["8 KV splits<br/>tree merge"]:::std --> OB["output bits B ≠ A"]:::bad
-    end
-    subgraph EX ["ExactAttention"]
-        direction TB
-        E1["any split, batch,<br/>draft tree or GPU"]:::ex --> OE["one answer:<br/>the exact result, rounded once"]:::good
-    end
-    SRC --> A
-    SRC --> B
-    SRC --> E1
-    style STD fill:transparent,stroke:#9c9c9c,stroke-dasharray:5 4
-    style EX fill:transparent,stroke:#9c9c9c,stroke-dasharray:5 4
-    classDef input fill:#257de0,stroke:#1757ac,color:#ffffff
-    classDef std fill:#efefef,stroke:#c2c2c2,color:#191919
-    classDef bad fill:#ec4647,stroke:#b52f30,color:#ffffff
-    classDef ex fill:#6a4ce2,stroke:#4b33b0,color:#ffffff
-    classDef good fill:#0aac23,stroke:#077a19,color:#ffffff
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/problem-dark.svg">
+    <img alt="Standard attention: one KV split gives output bits A, eight splits give different bits B. ExactAttention: any split, batch, draft tree or GPU gives one answer, the exact result rounded once" src="docs/img/problem-light.svg" width="820">
+  </picture>
+</p>
 
 ## The idea
 
@@ -80,33 +63,12 @@ recomputed exactly.
 
 ## The GPU kernel
 
-```mermaid
-flowchart TB
-    subgraph T1 ["① Tier 1: one fused Triton kernel per KV split"]
-        direction LR
-        IN["Query rows +<br/>KV cache<br/>(int8 digit planes)"]:::input --> S
-        S["<b>Scores</b><br/>int8 tensor cores,<br/>exact int32 sums"]:::tc --> W
-        W["<b>Weights 2^t</b><br/>integer exp2,<br/>proven bound"]:::int --> P
-        P["<b>P·V</b><br/>int8 tensor cores,<br/>anchored per split"]:::tc
-        S -.->|"rare"| R["windowed recompute<br/>of that key column"]:::rare -.-> W
-        W -.->|"≈ 2⁻¹⁴"| F["float64 exp2<br/>of that key column"]:::rare -.-> P
-    end
-    subgraph T2G ["② Certify and combine"]
-        direction LR
-        C{"bounds decide<br/>the rounding?"}:::check
-        C -->|"yes: almost all"| M["<b>Combine splits</b><br/>one final rounding"]:::int --> O["bf16 output<br/>= the exact spec"]:::good
-        C -->|"no: a few pairs"| T2["<b>Tier 2</b><br/>int64 recompute<br/>on the GPU"]:::rare --> M
-    end
-    T1 ==> T2G
-    style T1 fill:transparent,stroke:#9c9c9c,stroke-dasharray:5 4
-    style T2G fill:transparent,stroke:#9c9c9c,stroke-dasharray:5 4
-    classDef input fill:#257de0,stroke:#1757ac,color:#ffffff
-    classDef tc fill:#76b900,stroke:#4f7c00,color:#ffffff
-    classDef int fill:#6a4ce2,stroke:#4b33b0,color:#ffffff
-    classDef check fill:#f2a600,stroke:#b57c00,color:#0b0b0b
-    classDef rare fill:#f47230,stroke:#b9531f,color:#ffffff
-    classDef good fill:#0aac23,stroke:#077a19,color:#ffffff
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/kernel-dark.svg">
+    <img alt="Tier 1, per KV split: int8 tensor-core scores, integer exp2 weights, int8 tensor-core P·V, with rare recomputes. Then certify: certified pairs are combined with one final rounding into bf16; the rest go through tier 2, an int64 recompute" src="docs/img/kernel-light.svg" width="820">
+  </picture>
+</p>
 
 Green steps run on tensor cores, purple in exact integer arithmetic, orange only on the rare
 inputs the fast path cannot certify. The main techniques, each with its measurements in the
