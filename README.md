@@ -11,7 +11,7 @@ draft tree or GPU.
 ![Python](https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white)
 ![Triton](https://img.shields.io/badge/Triton-3.9-f47230)
 ![NVIDIA](https://img.shields.io/badge/NVIDIA-Blackwell%20sm__120-76B900?logo=nvidia&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-226%20passing-0aac23)
+![Tests](https://img.shields.io/badge/tests-222%20passing-0aac23)
 ![Output](https://img.shields.io/badge/output-bit--exact-6a4ce2)
 
 [The problem](#the-problem) · [The idea](#the-idea) · [The GPU kernel](#the-gpu-kernel) ·
@@ -24,7 +24,7 @@ draft tree or GPU.
 | | |
 |---|---|
 | 🎯 **Bit-exact by definition** | Exact sums and one final rounding, so reduction order cannot change the answer ([spec](docs/SPEC.md)) |
-| ⚡ **1.7–1.9× FlashInfer's step time on large-cache decode** | int8 tensor-core kernels for an RTX PRO 6000 Blackwell, every row certified exact |
+| ⚡ **1.74–1.96× FlashInfer's step time on large-cache decode** | int8 tensor-core kernels for an RTX PRO 6000 Blackwell, every row certified exact |
 | 🔁 **Speculative decoding without drift** | Qwen3-0.6B with 4-token drafts emits the same tokens as sequential decoding; standard attention diverges at token 4 |
 | 🧪 **0 fallbacks on 917,504 real rows** | Every causal row of Qwen3-0.6B on WikiText-2 certified with int64 windows |
 | 🖥️ **Same SHA-256 on every device** | C++ on x86, PyTorch on an Intel Arc GPU, Triton on NVIDIA Blackwell |
@@ -87,8 +87,7 @@ design log:
   ([D15](docs/DESIGN.md#d15-weights-without-float64-integer-exp2-with-a-proven-bound-q4)). The
   Blackwell card runs float64 at 1/64 rate, so only weights too close to a rounding boundary
   (about 2⁻¹⁴) are redone in float64; verify redoes only their key columns
-  ([D45](docs/DESIGN.md#d45-float64-exp2-by-key-column),
-  [D47](docs/DESIGN.md#d47-the-first-column-in-the-branch-the-rest-beside-it)).
+  ([D45](docs/DESIGN.md#d45-float64-exp2-by-key-column)).
 - **Fixed anchors per KV split.** Each row's weights are anchored once per split, so P·V's digit
   sums stay in the MMA accumulators across tiles instead of being re-anchored and merged per tile
   ([D43](docs/DESIGN.md#d43-fixed-anchors-per-kv-split)).
@@ -102,7 +101,7 @@ design log:
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/speed-dark.svg">
-    <img alt="Step time of exact attention divided by FlashInfer's, per shape: decode 1.7-1.9x against a 2x goal, verify 3.9-12.4x against a 5x goal" src="docs/img/speed-light.svg" width="820">
+    <img alt="Step time of exact attention divided by FlashInfer's, per shape: decode 1.74-1.96x against a 2x goal, verify 3.74-11.52x against a 5x goal" src="docs/img/speed-light.svg" width="820">
   </picture>
 </p>
 
@@ -117,22 +116,22 @@ for bit-exact output. The two goals:
 
 | goal | shape | FlashInfer (ms) | exact (ms) | ratio | met |
 |---|---|---|---|---|---|
-| decode | B=1, 64K | 0.187 | 0.324 | **1.7×** | ✅ |
-| decode | B=8, 16K | 0.359 | 0.634 | **1.8×** | ✅ |
-| decode | B=32, 4K | 0.359 | 0.688 | **1.9×** | ✅ |
-| decode | B=32, 16K | 1.405 | 2.449 | **1.7×** | ✅ |
-| verify | B=1, 4K | 0.012 | 0.060 | **4.8×** | ✅ |
-| verify | B=1, 16K | 0.021 | 0.226 | **10.9×** | ❌ |
-| verify | B=8, 4K | 0.034 | 0.426 | **12.4×** | ❌ |
-| verify | B=8, 16K | 0.363 | 1.425 | **3.9×** | ✅ |
+| decode | B=1, 64K | 0.187 | 0.337 | **1.80×** | ✅ |
+| decode | B=8, 16K | 0.359 | 0.649 | **1.81×** | ✅ |
+| decode | B=32, 4K | 0.360 | 0.706 | **1.96×** | ✅ |
+| decode | B=32, 16K | 1.407 | 2.448 | **1.74×** | ✅ |
+| verify | B=1, 4K | 0.013 | 0.060 | **4.80×** | ✅ |
+| verify | B=1, 16K | 0.021 | 0.202 | **9.54×** | ❌ |
+| verify | B=8, 4K | 0.035 | 0.400 | **11.52×** | ❌ |
+| verify | B=8, 16K | 0.363 | 1.356 | **3.74×** | ✅ |
 
 **Decode: met on all four shapes. Verify: met on two of four.** The
 [design log](docs/DESIGN.md) records the 47 design decisions behind these numbers (D1–D47), each
 with its measurements, including the ones that made things slower.
 
-Times are from run 1148 at the default settings. Shapes outside the two goals, with bf16
-caches of 134 MB or less, cost more: one-token decode runs at 3.0–8.2× FlashInfer there, and verify at n = 1K at
-4.0–6.4×.
+Times are from run 1146 at the default settings. Shapes outside the two goals, with bf16
+caches of 134 MB or less, cost more: one-token decode runs at 2.9–8.2× FlashInfer there, and verify at n = 1K at
+4.1–5.8×.
 
 ### Why two verify shapes miss
 
@@ -144,8 +143,8 @@ caches of 134 MB or less, cost more: one-token decode runs at 3.0–8.2× FlashI
   improvement closes that; it needs a smaller cache encoding.
 - **Verify B=1 16K is bound by latency.** The cache fits in L2, but each SM runs one 255-register
   program whose 16-row tile is a chain of short phases, each closed by a reduction across its 8
-  warps. In the run 1148 profile, tier 1's launch takes 0.161 ms, 7.8× FlashInfer on its own, and
-  tier 2 another 0.045 ms. Meeting 5× (0.10 ms) needs tiles about twice as cheap and tier 2 nearly
+  warps. In the run 1146 profile, tier 1's launch takes 0.156 ms, 7.4× FlashInfer on its own, and
+  tier 2 another 0.040 ms. Meeting 5× (0.11 ms) needs tiles about twice as cheap and tier 2 nearly
   free, or two programs per SM; forcing that at 128 registers spilled 2.4 KB per thread and ran
   1.5× slower (run 1139).
 
@@ -184,7 +183,7 @@ Reports: [validation](results/validation_qwen3-0.6b.md), [window widths](results
 | **GPU kernels** | Fused split-KV attention in Triton for Blackwell (sm_120): int8 tensor-core MMAs for exact scores and P·V, a 255-register budget, CUDA-graph benchmarking against FlashInfer |
 | **Numerical analysis** | A spec with a no-ties proof for exp2, error bounds that certify each rounding (Ziv's strategy), an integer exp2 with a proven bound |
 | **Performance engineering** | SASS-level static profiles, Nsight Compute, in-kernel phase clocks, and controlled A/B runs; regressions kept in the log next to the wins |
-| **Verification** | A big-integer reference, a bit-accurate Python model, 226 tests run through Triton's CPU interpreter, and SHA-256 fixtures across three device families |
+| **Verification** | A big-integer reference, a bit-accurate Python model, 222 tests (the Triton kernels run on Triton's CPU interpreter), and SHA-256 fixtures across three device families |
 | **Constrained infrastructure** | All NVIDIA work on a free, preemptible HPC tier: 55-minute staged jobs that resume after cancellation, and a pinned, self-rebuilding environment |
 
 ## Repository layout

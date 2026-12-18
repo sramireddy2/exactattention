@@ -8,18 +8,18 @@ for both modes (CVD and normal-vision separation); every bar carries a direct va
 """
 import os
 
-RUN = "1148"
+RUN = "1146"
 # (goal, shape, FlashInfer ms, exact ms at the default config). FlashInfer's times come from the
 # benchmark's GB/s column, which keeps more digits than its ms column.
 ROWS = [
-    ("decode", "B=1, 64K", 0.1869, 0.324),
-    ("decode", "B=8, 16K", 0.3586, 0.634),
-    ("decode", "B=32, 4K", 0.3589, 0.688),
-    ("decode", "B=32, 16K", 1.4054, 2.449),
-    ("verify", "B=1, 4K", 0.0124, 0.060),
-    ("verify", "B=1, 16K", 0.0208, 0.226),
-    ("verify", "B=8, 4K", 0.0344, 0.426),
-    ("verify", "B=8, 16K", 0.3635, 1.425),
+    ("decode", "B=1, 64K", 0.18706, 0.337),
+    ("decode", "B=8, 16K", 0.35887, 0.649),
+    ("decode", "B=32, 4K", 0.35959, 0.706),
+    ("decode", "B=32, 16K", 1.40727, 2.448),
+    ("verify", "B=1, 4K", 0.01251, 0.060),
+    ("verify", "B=1, 16K", 0.02118, 0.202),
+    ("verify", "B=8, 4K", 0.03473, 0.400),
+    ("verify", "B=8, 16K", 0.36250, 1.356),
 ]
 GOAL = {"decode": 2.0, "verify": 5.0}
 TITLE = {"decode": "Decode  ·  1 token", "verify": "Verify  ·  8 draft tokens"}
@@ -32,7 +32,7 @@ THEMES = {
 }
 
 W, LEFT, RIGHT = 820, 118, 170          # canvas width, label column, value column
-XMAX = 14.0
+XMAX = 12.0
 ROW, BAR, HEAD, GAP = 30, 18, 34, 18    # row pitch, bar thickness, group header, gap between groups
 TOP = 92
 FONT = 'font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif"'
@@ -66,10 +66,10 @@ def svg(theme):
             out.append(f'<text x="{LEFT - 12}" y="{by + BAR / 2 + 4.5:.1f}" text-anchor="end" font-size="13" '
                        f'fill="{c["ink"]}" {FONT}>{shape}</text>')
             out.append(f'<path d="{bar_path(x(0), x(r), by, BAR)}" fill="{c[g]}">'
-                       f'<title>{g} {shape}: {ex:.3f} ms vs FlashInfer {fi:.3f} ms = {r:.1f}x</title></path>')
+                       f'<title>{g} {shape}: {ex:.3f} ms vs FlashInfer {fi:.3f} ms = {r:.2f}x</title></path>')
             vx = x(XMAX) + 70
             out.append(f'<text x="{vx:.1f}" y="{by + BAR / 2 + 4.5:.1f}" text-anchor="end" font-size="13" '
-                       f'font-weight="600" fill="{c["ink"]}" {FONT}>{r:.1f}×</text>')
+                       f'font-weight="600" fill="{c["ink"]}" {FONT}>{r:.2f}×</text>')
             out.append(f'<text x="{vx + 10:.1f}" y="{by + BAR / 2 + 4.5:.1f}" font-size="13" '
                        f'fill="{c["ink2"]}" {FONT}>{"✓ met" if met else "✗ missed"}</text>')
             y += ROW

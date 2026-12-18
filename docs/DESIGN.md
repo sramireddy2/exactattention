@@ -3138,6 +3138,8 @@ also wins at B=8 16K (1.356 against x0's 1.380).
 
 ## D46. Column steps without a nested branch
 
+*Reverted to D45 after run 1148 (see its Decision below).*
+
 Run 1145 found programs without a float64 tile 5% slower with D45's column fix (47.5 → 49.9 µs at
 verify B=1 4K), which ate most of B=1 4K's margin under 5×. That cost runs on every tile, not just
 the rare ones, so it came from how the column code compiled, not from running it.
@@ -3237,6 +3239,8 @@ before because the loop carried the `risky` mask as i1, so it would carry it as 
 
 ## D47. The first column in the branch, the rest beside it
 
+*Reverted to D45 after run 1148 (see its Decision below).*
+
 Run 1147 needs a float64 tile to cost what D45's did (one column step, usually) while clean tiles
 keep D46's code. Three ways were tried offline (sm_120, verify default):
 
@@ -3313,14 +3317,15 @@ The B=1 4K profile (TIMERS build, program means in µs):
   than in run 1146. Divided by each run's `x0`, D47 is still 2-8% slower there. One run each, so
   the size is uncertain. At B=8 16K, `x0` beats D47 as well.
 
-**Decision:** D47 stays, because it passed the bar set before the run (B=1 4K under 0.065 ms).
-D45 (commit 2ff3fbc) is the better choice for the three larger shapes; neither version changes
-which goals are met.
+**Decision:** D47 passed the bar set before the run (B=1 4K under 0.065 ms), but D45 ties it there
+and measured faster on the other three shapes. So D46 and D47 are reverted: the kernel and its
+tests are D45's again (commit 2ff3fbc), and the README quotes run 1146, which measured that kernel.
 
-**Final standing.** Goal 1 (decode within 2×) is met on 4 of 4 shapes: 1.7× at B=1 64K, 1.8× at
-B=8 16K, 1.9× at B=32 4K and 1.7× at B=32 16K. Goal 2 (verify within 5×) is met on 2 of 4: B=1 4K
-and B=8 16K. B=8 4K is bound by the exact cache's bytes (D41) and B=1 16K by latency. Optimization
-stops here.
+**Final standing** (run 1146, default settings). Goal 1 (decode within 2×) is met on 4 of 4 shapes:
+1.80× at B=1 64K, 1.81× at B=8 16K, 1.96× at B=32 4K and 1.74× at B=32 16K. Goal 2 (verify within
+5×) is met on 2 of 4: 4.80× at B=1 4K and 3.74× at B=8 16K. B=8 4K (11.52×) is bound by the exact
+cache's bytes (D41) and B=1 16K (9.54×) by latency. B=32 4K and B=1 4K pass with only 2% and 4% to
+spare. Optimization stops here.
 
 ## Open questions
 
