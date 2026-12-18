@@ -3283,6 +3283,45 @@ full suite on the CPU interpreter.
 The float64 branches compile to blocks outside the key loop, so the static count does not price
 them. Run 1148 measures that.
 
+### Run 1148: verify B=1 4K back to 0.060 ms; D45 was faster on the other shapes
+
+Same node as runs 1146 and 1147 (atl1-1-03-020-2-0). All stages passed, the fixture matched, and
+nothing was uncertified. The first job ran out of time during verify, so verify and the profile
+come from its successor job ten hours later.
+
+| verify T=8, ms | D45 (1146) | `x0` (1146) | D46 (1147) | `x0` (1147) | D47 (1148) | `x0` (1148) | D47 / FlashInfer |
+|---|---|---|---|---|---|---|---|
+| B=1 4K | 0.060 | 0.068 | 0.072 | 0.068 | 0.060 | 0.068 | 4.8× |
+| B=1 16K | 0.202 | 0.229 | 0.235 | 0.239 | 0.226 | 0.238 | 10.9× |
+| B=8 4K | 0.400 | 0.418 | 0.435 | 0.437 | 0.426 | 0.436 | 12.4× |
+| B=8 16K | 1.356 | 1.380 | 1.459 | 1.389 | 1.425 | 1.379 | 3.9× |
+
+The B=1 4K profile (TIMERS build, program means in µs):
+
+| | D45 (1146) | D46 (1147) | D47 (1148) | `x0` (1148) |
+|---|---|---|---|---|
+| programs without a fallback (144) | 49.7 | 47.7 | 49.9 | 47.6 |
+| programs with one (32) | 54.1 | 57.8 | 54.4 | 56.1 |
+| launch span | 57.6 | 69.1 | 57.9 | 65.0 |
+
+- **Float64 tiles are fixed.** They cost what D45's did, and B=1 4K is back under 5×.
+- **Clean tiles are not.** Clean programs cost 5% more than `x0`'s, the same as D45's, although
+  the SASS on their path is within 1% of `x0`'s. The static count did not predict this, so D46's
+  explanation (extra anchor copies) is at most part of the cost. The cause is not known.
+- **D47 is no better than D45.** It ties at B=1 4K and is 5-12% slower on the other three shapes.
+  Part of that is the run: `x0`, the unchanged control, was also 4% slower at B=1 16K and B=8 4K
+  than in run 1146. Divided by each run's `x0`, D47 is still 2-8% slower there. One run each, so
+  the size is uncertain. At B=8 16K, `x0` beats D47 as well.
+
+**Decision:** D47 stays, because it passed the bar set before the run (B=1 4K under 0.065 ms).
+D45 (commit 2ff3fbc) is the better choice for the three larger shapes; neither version changes
+which goals are met.
+
+**Final standing.** Goal 1 (decode within 2×) is met on 4 of 4 shapes: 1.7× at B=1 64K, 1.8× at
+B=8 16K, 1.9× at B=32 4K and 1.7× at B=32 16K. Goal 2 (verify within 5×) is met on 2 of 4: B=1 4K
+and B=8 16K. B=8 4K is bound by the exact cache's bytes (D41) and B=1 16K by latency. Optimization
+stops here.
+
 ## Open questions
 
 - **Q1. Real activations.** How wide must the score, Z and N windows be on real model
