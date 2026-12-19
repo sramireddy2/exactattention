@@ -1,4 +1,4 @@
-"""Draw the README's speed chart and two diagrams as static SVGs (light and dark), no dependencies.
+"""Draw the README's charts and diagrams as static SVGs (light and dark), no dependencies.
 
     python scripts/readme_figures.py
 
@@ -198,10 +198,99 @@ def kernel(theme):
     ])
 
 
+def text(c, tx, ty, s, size=13, bold=False, soft=False, anchor="start", mono=False):
+    font = 'font-family="ui-monospace, SFMono-Regular, Consolas, Menlo, monospace"' if mono else FONT
+    return (f'<text x="{tx}" y="{ty}" text-anchor="{anchor}" font-size="{size}" '
+            f'font-weight="{700 if bold else 400}" fill="{c["ink2" if soft else "ink"]}" {font}>{s}</text>')
+
+
+def order(theme):
+    """Why bits change: the same three numbers, added in two orders. Any Python prompt prints these."""
+    c = THEMES[theme]
+    parts = [text(c, 24, 36, "Same three numbers, two orders, two answers", 19, True),
+             text(c, 24, 58, "Computers round after every addition. Paste either line into Python to see it.", soft=True)]
+    for y, a, b, mid, res, role in (
+            (78, "(0.1 + 0.2)", " + 0.3", "0.1 + 0.2 first", "0.6000000000000001", "bad"),
+            (146, "0.1 + ", "(0.2 + 0.3)", "0.2 + 0.3 first", "0.6", "std")):
+        parts += [box(c, 24, y, 220, 52, "input", []), text(c, 134, y + 31, a + b, 15, True, anchor="middle", mono=True),
+                  arrow(c, f"M244,{y + 26} H300"), box(c, 302, y, 190, 52, "std", [mid, "round, then add the rest"]),
+                  arrow(c, f"M492,{y + 26} H548"), box(c, 550, y, 246, 52, role, []),
+                  text(c, 673, y + 31, res, 15, True, anchor="middle", mono=True)]
+    parts.append(text(c, 410, 226, "An attention kernel does this with thousands of numbers, in an order the GPU and the batch decide.",
+                      soft=True, anchor="middle"))
+    return frame(c, 246, "0.1 + 0.2 + 0.3 gives 0.6000000000000001 or 0.6 depending on the order of addition", parts)
+
+
+def certify(theme):
+    """The certificate: an error range inside one rounding cell decides the answer; one across a line does not."""
+    c = THEMES[theme]
+    parts = [text(c, 24, 36, "Fast math, plus a check that it cannot have changed the answer", 19, True),
+             text(c, 24, 58, "Dashed lines are where rounding flips from one output value to the next.", soft=True)]
+    for y, name, sub, lo, hi, role, verdict, then in (
+            (84, "Almost always", "the range fits", 352, 416, "good", "Only one answer possible", "keep it"),
+            (184, "Rarely", "the range crosses a line", 432, 496, "rare", "Two answers possible", "recompute exactly")):
+        x0, x1, ly = 210, 560, y + 52
+        parts += [text(c, 24, y + 44, name, 14, True), text(c, 24, y + 63, sub, soft=True),
+                  f'<line x1="{x0}" y1="{ly}" x2="{x1}" y2="{ly}" stroke="{c["ink2"]}" stroke-width="1.8"/>']
+        for tx in (306, 464):
+            parts.append(f'<line x1="{tx}" y1="{ly - 30}" x2="{tx}" y2="{ly + 22}" stroke="{c["ink2"]}" '
+                         f'stroke-width="1.5" stroke-dasharray="4 4"/>')
+        for tx in (227, 385, 543):
+            parts.append(f'<circle cx="{tx}" cy="{ly}" r="5" fill="{c["ink"]}"/>')
+        parts.append(f'<rect x="{lo}" y="{ly - 13}" width="{hi - lo}" height="26" rx="6" fill="{ROLE[role]}" '
+                     f'fill-opacity="0.35" stroke="{ROLE[role]}" stroke-width="2"/>')
+        parts.append(text(c, (lo + hi) / 2, ly - 36, "error range", 12, soft=True, anchor="middle"))
+        parts += [arrow(c, f"M572,{ly} H598"), box(c, 600, ly - 29, 196, 58, role, [verdict, then], role == "rare")]
+    parts.append(text(c, 385, 276, "dots: the values the output format can hold", 12, soft=True, anchor="middle"))
+    return frame(c, 292, "If the error range lies between two rounding lines the answer is certain; if it crosses one it is recomputed", parts)
+
+
+# (group title, [(label, changed, total, shown value, is ExactAttention)]). Sources:
+# results/cross_device_qwen3-0.6b.md and results/spec_decode_qwen3-0.6b.md.
+CHANGED = [
+    ("Same inputs on a CPU and on an Intel GPU  ·  6,144 attention rows", [
+        ("Standard, bf16", 6062, 6144, "98.7%", False), ("Standard, fp32", 594, 6144, "9.7%", False),
+        ("ExactAttention", 0, 6144, "0", True)]),
+    ("Draft tokens checked together or decoded one by one  ·  48 tokens", [
+        ("Standard", 47, 48, "47 of 48", False), ("Standard attention,", 47, 48, "47 of 48", False),
+        ("ExactAttention,", 0, 48, "0 of 48", True)]),
+]
+NOTE = {(1, 1): "row-invariant linears", (1, 2): "row-invariant linears"}   # second label line
+
+
+def results(theme):
+    c = THEMES[theme]
+    left, width = 176, 520
+    parts = [text(c, 24, 36, "How many results change when they should not?", 19, True),
+             text(c, 24, 58, "Share of rows with at least one different bit, Qwen3-0.6B. Shorter is better.", soft=True)]
+    y = 88
+    for g, (title, rows) in enumerate(CHANGED):
+        parts.append(text(c, 24, y + 4, title, 13.5, True))
+        y += 18
+        y0 = y
+        for r, (label, n, total, shown, ours) in enumerate(rows):
+            cy = y + 18
+            note = NOTE.get((g, r))
+            parts.append(text(c, left - 12, cy + (-2 if note else 4.5), label, 13, ours, anchor="end"))
+            if note:
+                parts.append(text(c, left - 12, cy + 13, note, 11.5, soft=True, anchor="end"))
+            end = left + width * n / total
+            if n:
+                parts.append(f'<path d="{bar_path(left, end, cy - 9, 18)}" fill="{ROLE["std"]}"/>')
+            else:
+                parts.append(f'<circle cx="{left}" cy="{cy}" r="5.5" fill="{c["decode"]}"/>')
+            parts.append(text(c, end + 12, cy + 4.5, shown, 13, True))
+            y += 36
+        parts.append(f'<line x1="{left}" y1="{y0}" x2="{left}" y2="{y}" stroke="{c["axis"]}" stroke-width="1"/>')
+        y += 26
+    return frame(c, y - 6, "Share of rows that change: standard attention 98.7%, 9.7% and 47 of 48; ExactAttention 0", parts)
+
+
 def main():
     d = os.path.join(os.path.dirname(__file__), "..", "docs", "img")
     os.makedirs(d, exist_ok=True)
-    for name, draw in (("speed", svg), ("problem", problem), ("kernel", kernel)):
+    for name, draw in (("speed", svg), ("problem", problem), ("kernel", kernel), ("order", order),
+                       ("certify", certify), ("results", results)):
         for theme in THEMES:
             with open(os.path.join(d, f"{name}-{theme}.svg"), "w", encoding="utf-8", newline="\n") as f:
                 f.write(draw(theme))
