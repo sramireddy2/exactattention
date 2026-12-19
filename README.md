@@ -102,7 +102,7 @@ attention. If you need the same bits every time, here is how the options compare
 | **Same result for any batch size** | No | Yes | Yes |
 | **Same result if the split size changes** | No | No, the split size is part of the recipe | Yes |
 | **Same result on a different chip** | No | Not promised. vLLM [says](https://docs.vllm.ai/en/latest/usage/reproducibility/) same hardware and same version only | Yes on all three tested: x86 CPU, Intel Arc, NVIDIA Blackwell |
-| **What it costs** | Nothing | SGLang [reports](https://lmsys.org/blog/2025-09-22-sglang-deterministic/) 34% slower on average, for the whole engine | 1.7–2.0× the attention time on large-cache decoding, up to 11.5× when checking drafts |
+| **What it costs** | Nothing | SGLang [reports](https://lmsys.org/blog/2025-09-22-sglang-deterministic/) 34% slower on average, for the whole engine | 1.7–2.0× the attention time when decoding from large caches, 2.9–8.2× from small ones, up to 11.5× when checking drafts |
 | **Covers the whole model** | Yes | Yes | No, attention only |
 | **Ready for production** | Yes | Yes (vLLM calls its mode beta) | No, not wired into an engine |
 
@@ -263,7 +263,7 @@ things slower.
 | 6,144 real rows, Intel Arc GPU vs x86 CPU, two separate implementations | 0 rows differ ([report](results/cross_device_qwen3-0.6b.md)) |
 | 4,096 real rows on an NVIDIA Blackwell GPU, with PyTorch and with the Triton kernels | same SHA-256 as the CPU |
 | 48 tokens of speculative decoding vs normal decoding, on a CPU | same tokens, same bits ([report](results/spec_decode_qwen3-0.6b.md)) |
-| 222 tests against a slow reference that uses whole-number math and never rounds early | all pass |
+| 222 tests, including comparisons with a slow reference that uses whole-number math and never rounds early | all pass |
 
 The limits: one small model on real data, one NVIDIA GPU, and no test yet inside a serving engine.
 
